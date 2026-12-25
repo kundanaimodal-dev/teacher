@@ -50,7 +50,9 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // OkHttp & Coroutines
+    // OkHttp, Cronet & Coroutines
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.chromium.net:cronet-embedded:119.6045.31")
+    implementation("com.google.net.cronet:cronet-okhttp:0.1.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 }
