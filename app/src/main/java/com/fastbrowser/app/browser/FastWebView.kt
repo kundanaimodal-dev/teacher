@@ -60,10 +60,9 @@ fun FastWebView(
 
                 val cachedUserAgent = settings.userAgentString.orEmpty()
 
-                CookieManager.getInstance().apply {
-                    setAcceptCookie(true)
-                    setAcceptThirdPartyCookies(this@apply, true)
-                }
+                val cookieManager = CookieManager.getInstance()
+                cookieManager.setAcceptCookie(true)
+                cookieManager.setAcceptThirdPartyCookies(this, true)
 
                 setDownloadListener { downloadUrl, userAgent, contentDisposition, mimetype, _ ->
                     if (!downloadUrl.isNullOrBlank()) {
