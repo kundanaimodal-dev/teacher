@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.annotation.RequiresApi
+import com.google.net.cronet.okhttptransport.CronetInterceptor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -14,6 +15,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.chromium.net.CronetEngine
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -23,14 +25,9 @@ import java.util.concurrent.atomic.AtomicLong
 
 class SegmentWorker(
     private val context: Context,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private val client: OkHttpClient = buildFastClient(context)
 ) {
-    private val segmentCount = 8
+    private val segmentCount = 16
     private val minSegmentedBytes = 64 * 1024L
     private val progressThrottleMs = 250L
 
@@ -318,5 +315,26 @@ class SegmentWorker(
                 if (headers.userAgent.isNotBlank()) addHeader("User-Agent", headers.userAgent)
                 if (headers.referer.isNotBlank()) addHeader("Referer", headers.referer)
             }
+    }
+
+    companion object {
+        private fun buildFastClient(context: Context): OkHttpClient {
+            val builder = OkHttpClient.Builder()
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+
+            runCatching {
+                val cronetEngine = CronetEngine.Builder(context.applicationContext)
+                    .enableHttp2(true)
+                    .enableQuic(true)
+                    .enableBrotli(true)
+                    .build()
+                builder.addInterceptor(CronetInterceptor.newBuilder(cronetEngine).build())
+            }
+
+            return builder.build()
+        }
     }
 }
