@@ -20,6 +20,7 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -32,6 +33,8 @@ class SegmentWorker(
     private val minSegmentedBytes = 64 * 1024L
     private val progressThrottleMs = 250L
     private val ioBufferSize = 64 * 1024
+    private val reconnectIntervalMs = 15_000L
+    private val maxSegmentRetries = 3
 
     private class RangeNotSupportedException : Exception()
 
@@ -85,6 +88,7 @@ class SegmentWorker(
             val rangeProbe = buildRequest(task.url, task.headers)
                 .get()
                 .addHeader("Range", "bytes=0-0")
+                .addHeader("Connection", "close")
                 .build()
 
             client.newCall(rangeProbe).execute().use { response ->
@@ -129,35 +133,72 @@ class SegmentWorker(
                 val endByte = if (index == segmentCount - 1) totalBytes - 1 else (startByte + segmentSize - 1)
                 val expectedLength = (endByte - startByte) + 1
                 val partFile = File(partDir, "part_$index")
-                val alreadyDownloaded = if (partFile.exists()) partFile.length().coerceAtMost(expectedLength) else 0L
-                val resumeStart = startByte + alreadyDownloaded
+                var alreadyDownloaded = if (partFile.exists()) {
+                    partFile.length().coerceAtMost(expectedLength)
+                } else {
+                    0L
+                }
+                var retryCount = 0
 
-                if (resumeStart > endByte) return@async
+                while (startByte + alreadyDownloaded <= endByte && !isPaused()) {
+                    val resumeStart = startByte + alreadyDownloaded
+                    val request = buildRequest(task.url, task.headers)
+                        .addHeader("Range", "bytes=$resumeStart-$endByte")
+                        .addHeader("Connection", "close")
+                        .build()
 
-                val request = buildRequest(task.url, task.headers)
-                    .addHeader("Range", "bytes=$resumeStart-$endByte")
-                    .build()
+                    val connStartMs = System.currentTimeMillis()
+                    var shouldReconnect = false
+                    val call = client.newCall(request)
 
-                client.newCall(request).execute().use { response ->
-                    if (response.code == 200) {
-                        throw RangeNotSupportedException()
-                    }
-                    if (response.code != 206) {
-                        throw IllegalStateException("Segment $index failed: ${response.code}")
-                    }
-                    val body = response.body ?: throw IllegalStateException("Empty body for segment $index")
-                    val appendMode = alreadyDownloaded > 0L
-
-                    body.byteStream().use { input ->
-                        FileOutputStream(partFile, appendMode).use { output ->
-                            val buffer = ByteArray(ioBufferSize)
-                            var read: Int
-                            while (input.read(buffer).also { read = it } != -1) {
-                                if (isPaused()) return@async
-                                output.write(buffer, 0, read)
-                                val current = totalDownloaded.addAndGet(read.toLong())
-                                emitThrottledProgress(current, totalBytes, lastEmitMs, onProgress)
+                    try {
+                        call.execute().use { response ->
+                            if (response.code == 200) {
+                                throw RangeNotSupportedException()
                             }
+                            if (response.code != 206) {
+                                throw IllegalStateException("Segment $index failed: ${response.code}")
+                            }
+                            val body = response.body
+                                ?: throw IllegalStateException("Empty body for segment $index")
+                            val appendMode = alreadyDownloaded > 0L
+
+                            body.byteStream().use { input ->
+                                FileOutputStream(partFile, appendMode).use { output ->
+                                    val buffer = ByteArray(ioBufferSize)
+                                    var read: Int
+                                    while (input.read(buffer).also { read = it } != -1) {
+                                        if (isPaused()) {
+                                            output.flush()
+                                            call.cancel()
+                                            return@async
+                                        }
+                                        output.write(buffer, 0, read)
+                                        alreadyDownloaded += read.toLong()
+                                        retryCount = 0
+                                        val current = totalDownloaded.addAndGet(read.toLong())
+                                        emitThrottledProgress(current, totalBytes, lastEmitMs, onProgress)
+
+                                        if (System.currentTimeMillis() - connStartMs >= reconnectIntervalMs &&
+                                            startByte + alreadyDownloaded <= endByte
+                                        ) {
+                                            shouldReconnect = true
+                                            output.flush()
+                                            call.cancel()
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: IOException) {
+                        if (isPaused()) return@async
+                        if (shouldReconnect) {
+                            continue
+                        }
+                        retryCount++
+                        if (retryCount > maxSegmentRetries) {
+                            throw e
                         }
                     }
                 }
@@ -336,8 +377,8 @@ class SegmentWorker(
                 .dispatcher(dispatcher)
                 .protocols(listOf(Protocol.HTTP_1_1))
                 .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
-                .connectTimeout(30, TimeUnit.SECONDS)
-                .readTimeout(60, TimeUnit.SECONDS)
+                .connectTimeout(20, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
                 .followRedirects(true)
                 .followSslRedirects(true)
                 .build()
