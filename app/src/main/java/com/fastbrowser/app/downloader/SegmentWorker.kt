@@ -312,7 +312,7 @@ class SegmentWorker(
     }
 
     private fun sanitizeFileName(rawName: String): String {
-        val cleaned = rawName.trim().replace(Regex("[\\/:*?"<>|]"), "_")
+        val cleaned = rawName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
         return cleaned.ifBlank { "download.bin" }
     }
 
