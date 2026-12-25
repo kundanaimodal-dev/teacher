@@ -6,16 +6,17 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.annotation.RequiresApi
-import com.google.net.cronet.okhttptransport.CronetInterceptor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
-import org.chromium.net.CronetEngine
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -30,6 +31,7 @@ class SegmentWorker(
     private val segmentCount = 16
     private val minSegmentedBytes = 64 * 1024L
     private val progressThrottleMs = 250L
+    private val ioBufferSize = 64 * 1024
 
     private class RangeNotSupportedException : Exception()
 
@@ -80,18 +82,25 @@ class SegmentWorker(
 
     private fun probeServer(task: DownloadTask): Pair<Boolean, Long> {
         return runCatching {
-            val headRequest = buildRequest(task.url, task.headers)
-                .head()
+            val rangeProbe = buildRequest(task.url, task.headers)
+                .get()
+                .addHeader("Range", "bytes=0-0")
                 .build()
 
-            client.newCall(headRequest).execute().use { response ->
+            client.newCall(rangeProbe).execute().use { response ->
+                if (response.code == 206) {
+                    val total = response.header("Content-Range")
+                        ?.substringAfter("/")
+                        ?.toLongOrNull() ?: -1L
+                    if (total > 0L) {
+                        return@runCatching true to total
+                    }
+                }
                 if (!response.isSuccessful) {
                     return@runCatching false to -1L
                 }
-                val acceptRanges = response.header("Accept-Ranges").orEmpty()
-                val contentLength = response.header("Content-Length")?.toLongOrNull() ?: -1L
-                val supportsRanges = acceptRanges.contains("bytes", ignoreCase = true) && contentLength > 0L
-                supportsRanges to contentLength
+                val length = response.header("Content-Length")?.toLongOrNull() ?: -1L
+                false to length
             }
         }.getOrDefault(false to -1L)
     }
@@ -141,7 +150,7 @@ class SegmentWorker(
 
                     body.byteStream().use { input ->
                         FileOutputStream(partFile, appendMode).use { output ->
-                            val buffer = ByteArray(8192)
+                            val buffer = ByteArray(ioBufferSize)
                             var read: Int
                             while (input.read(buffer).also { read = it } != -1) {
                                 if (isPaused()) return@async
@@ -193,7 +202,7 @@ class SegmentWorker(
 
             body.byteStream().use { input ->
                 FileOutputStream(tempFile, false).use { output ->
-                    val buffer = ByteArray(8192)
+                    val buffer = ByteArray(ioBufferSize)
                     var read: Int
                     while (input.read(buffer).also { read = it } != -1) {
                         if (isPaused()) {
@@ -275,7 +284,7 @@ class SegmentWorker(
     }
 
     private fun copyFilesToStream(sourceFiles: List<File>, output: OutputStream) {
-        val buffer = ByteArray(8192)
+        val buffer = ByteArray(ioBufferSize)
         for (file in sourceFiles) {
             if (!file.exists()) continue
             FileInputStream(file).use { input ->
@@ -303,7 +312,7 @@ class SegmentWorker(
     }
 
     private fun sanitizeFileName(rawName: String): String {
-        val cleaned = rawName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val cleaned = rawName.trim().replace(Regex("[\\/:*?"<>|]"), "_")
         return cleaned.ifBlank { "download.bin" }
     }
 
@@ -319,22 +328,19 @@ class SegmentWorker(
 
     companion object {
         private fun buildFastClient(context: Context): OkHttpClient {
-            val builder = OkHttpClient.Builder()
+            val dispatcher = Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 16
+            }
+            return OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .protocols(listOf(Protocol.HTTP_1_1))
+                .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
                 .connectTimeout(30, TimeUnit.SECONDS)
                 .readTimeout(60, TimeUnit.SECONDS)
                 .followRedirects(true)
                 .followSslRedirects(true)
-
-            runCatching {
-                val cronetEngine = CronetEngine.Builder(context.applicationContext)
-                    .enableHttp2(true)
-                    .enableQuic(true)
-                    .enableBrotli(true)
-                    .build()
-                builder.addInterceptor(CronetInterceptor.newBuilder(cronetEngine).build())
-            }
-
-            return builder.build()
+                .build()
         }
     }
 }
