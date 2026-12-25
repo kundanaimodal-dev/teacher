@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.os.Message
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -44,7 +45,14 @@ fun FastWebView(
     adBlockFilter: AdBlockFilter = remember { AdBlockFilter() },
     onUrlChange: (String) -> Unit = {},
     onProgressChange: (Int) -> Unit = {},
-    onWebViewCreated: (WebView) -> Unit = {}
+    onWebViewCreated: (WebView) -> Unit = {},
+    onDownloadRequest: (
+        url: String,
+        fileName: String,
+        cookie: String,
+        userAgent: String,
+        referer: String
+    ) -> Unit = { _, _, _, _, _ -> }
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var canGoBack by remember { mutableStateOf(false) }
@@ -97,13 +105,30 @@ fun FastWebView(
 
                 setDownloadListener { downloadUrl, userAgent, contentDisposition, mimetype, _ ->
                     if (!downloadUrl.isNullOrBlank()) {
+                        val resolvedUserAgent = userAgent?.ifBlank { pageState.activeUserAgent }
+                            ?: pageState.activeUserAgent
+                        val referer = pageState.currentPageUrl
+                        val cookie = CookieManager.getInstance().getCookie(downloadUrl).orEmpty()
+                        val guessedName = URLUtil.guessFileName(
+                            downloadUrl,
+                            contentDisposition,
+                            mimetype
+                        ).ifBlank { "download.bin" }
+
                         requestSniffer.onDownloadDetected(
                             url = downloadUrl,
-                            userAgent = userAgent?.ifBlank { pageState.activeUserAgent }
-                                ?: pageState.activeUserAgent,
+                            userAgent = resolvedUserAgent,
                             contentDisposition = contentDisposition,
                             mimetype = mimetype,
-                            referer = pageState.currentPageUrl
+                            referer = referer
+                        )
+
+                        onDownloadRequest(
+                            downloadUrl,
+                            guessedName,
+                            cookie,
+                            resolvedUserAgent,
+                            referer
                         )
                     }
                 }
