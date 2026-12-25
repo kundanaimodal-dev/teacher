@@ -89,9 +89,10 @@ fun FastWebView(
                     setSupportMultipleWindows(popupBlockEnabled)
                 }
 
+                val webViewInstance = this
                 CookieManager.getInstance().apply {
                     setAcceptCookie(true)
-                    setAcceptThirdPartyCookies(this@apply, true)
+                    setAcceptThirdPartyCookies(webViewInstance, true)
                 }
 
                 setDownloadListener { downloadUrl, userAgent, contentDisposition, mimetype, _ ->

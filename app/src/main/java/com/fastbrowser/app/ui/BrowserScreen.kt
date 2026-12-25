@@ -3,7 +3,10 @@ package com.fastbrowser.app.ui
 import android.content.Intent
 import android.util.Patterns
 import android.webkit.WebView
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -11,11 +14,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Search
@@ -33,11 +41,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -56,6 +67,11 @@ import com.fastbrowser.app.downloader.DownloadService
 import java.net.URLEncoder
 import java.util.UUID
 
+private data class BrowserTab(
+    val id: String = UUID.randomUUID().toString(),
+    val url: String = "https://www.google.com"
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowserScreen(
@@ -67,11 +83,15 @@ fun BrowserScreen(
     onOpenSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    var currentUrl by remember { mutableStateOf("https://www.google.com") }
-    var inputText by remember { mutableStateOf(currentUrl) }
+    val tabs = remember { mutableStateListOf(BrowserTab()) }
+    var activeTabIndex by remember { mutableIntStateOf(0) }
+    val activeTab = tabs.getOrElse(activeTabIndex) { tabs.first() }
+
+    var inputText by remember(activeTab.id) { mutableStateOf(activeTab.url) }
     var progress by remember { mutableIntStateOf(100) }
     var webView by remember { mutableStateOf<WebView?>(null) }
     var showSheet by remember { mutableStateOf(false) }
+    var showTabsSheet by remember { mutableStateOf(false) }
 
     val requestSniffer = remember { RequestSniffer() }
     val detectedItems by requestSniffer.detectedItems.collectAsState()
@@ -88,10 +108,10 @@ fun BrowserScreen(
             browserSettings.searchEngine.searchUrlPrefix + query
         }
 
-        if (resolvedUrl == currentUrl) {
+        if (resolvedUrl == activeTab.url) {
             webView?.loadUrl(resolvedUrl)
         } else {
-            currentUrl = resolvedUrl
+            tabs[activeTabIndex] = activeTab.copy(url = resolvedUrl)
         }
         focusManager.clearFocus()
     }
@@ -136,6 +156,20 @@ fun BrowserScreen(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                     keyboardActions = KeyboardActions(onGo = { navigateToInput() })
                 )
+                IconButton(onClick = { showTabsSheet = true }) {
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.onSurface),
+                        modifier = Modifier.size(22.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = tabs.size.toString(),
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                }
                 IconButton(onClick = onOpenDownloads) {
                     Icon(imageVector = Icons.Default.Folder, contentDescription = "Downloads")
                 }
@@ -151,27 +185,29 @@ fun BrowserScreen(
                 )
             }
 
-            FastWebView(
-                url = currentUrl,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                isActive = isActive,
-                javaScriptEnabled = browserSettings.javaScriptEnabled,
-                popupBlockEnabled = browserSettings.popupBlockEnabled,
-                desktopMode = browserSettings.desktopMode,
-                requestSniffer = requestSniffer,
-                adBlockFilter = adBlockFilter,
-                onUrlChange = { newUrl ->
-                    currentUrl = newUrl
-                    inputText = newUrl
-                },
-                onProgressChange = { progress = it },
-                onWebViewCreated = {
-                    webView = it
-                    onWebViewCreated(it)
-                }
-            )
+            key(activeTab.id) {
+                FastWebView(
+                    url = activeTab.url,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    isActive = isActive,
+                    javaScriptEnabled = browserSettings.javaScriptEnabled,
+                    popupBlockEnabled = browserSettings.popupBlockEnabled,
+                    desktopMode = browserSettings.desktopMode,
+                    requestSniffer = requestSniffer,
+                    adBlockFilter = adBlockFilter,
+                    onUrlChange = { newUrl ->
+                        tabs[activeTabIndex] = tabs[activeTabIndex].copy(url = newUrl)
+                        inputText = newUrl
+                    },
+                    onProgressChange = { progress = it },
+                    onWebViewCreated = {
+                        webView = it
+                        onWebViewCreated(it)
+                    }
+                )
+            }
         }
     }
 
@@ -241,6 +277,86 @@ fun BrowserScreen(
                             }
                             HorizontalDivider(modifier = Modifier.padding(top = 8.dp))
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showTabsSheet) {
+        ModalBottomSheet(onDismissRequest = { showTabsSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Tabs (${tabs.size})",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Button(onClick = {
+                        tabs.add(BrowserTab())
+                        activeTabIndex = tabs.lastIndex
+                        showTabsSheet = false
+                    }) {
+                        Icon(imageVector = Icons.Default.Add, contentDescription = null)
+                        Text(" New Tab")
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(bottom = 24.dp)
+                ) {
+                    itemsIndexed(tabs, key = { _, tab -> tab.id }) { index, tab ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    activeTabIndex = index
+                                    showTabsSheet = false
+                                }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = tab.url,
+                                style = if (index == activeTabIndex) {
+                                    MaterialTheme.typography.titleSmall
+                                } else {
+                                    MaterialTheme.typography.bodyMedium
+                                },
+                                color = if (index == activeTabIndex) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp)
+                            )
+                            if (tabs.size > 1) {
+                                IconButton(onClick = {
+                                    tabs.removeAt(index)
+                                    if (activeTabIndex >= tabs.size) {
+                                        activeTabIndex = tabs.lastIndex
+                                    } else if (index < activeTabIndex) {
+                                        activeTabIndex -= 1
+                                    }
+                                }) {
+                                    Icon(imageVector = Icons.Default.Close, contentDescription = "Close Tab")
+                                }
+                            }
+                        }
+                        HorizontalDivider()
                     }
                 }
             }
