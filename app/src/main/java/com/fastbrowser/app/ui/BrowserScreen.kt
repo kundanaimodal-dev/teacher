@@ -98,6 +98,27 @@ fun BrowserScreen(
     val detectedItems by requestSniffer.detectedItems.collectAsState()
     val focusManager = LocalFocusManager.current
 
+    fun startDownload(
+        url: String,
+        fileName: String,
+        cookie: String,
+        userAgent: String,
+        referer: String
+    ) {
+        val intent = Intent(context, DownloadService::class.java).apply {
+            action = DownloadService.ACTION_START
+            putExtra(DownloadService.EXTRA_TASK_ID, UUID.randomUUID().toString())
+            putExtra(DownloadService.EXTRA_URL, url)
+            putExtra(DownloadService.EXTRA_FILE_NAME, fileName)
+            putExtra(DownloadService.EXTRA_COOKIE, cookie)
+            putExtra(DownloadService.EXTRA_USER_AGENT, userAgent)
+            putExtra(DownloadService.EXTRA_REFERER, referer)
+        }
+        ContextCompat.startForegroundService(context, intent)
+        Toast.makeText(context, "Download started: $fileName", Toast.LENGTH_SHORT).show()
+        onOpenDownloads()
+    }
+
     fun navigateToInput() {
         val raw = inputText.trim()
         if (raw.isEmpty()) return
@@ -206,6 +227,15 @@ fun BrowserScreen(
                     onWebViewCreated = {
                         webView = it
                         onWebViewCreated(it)
+                    },
+                    onDownloadRequest = { downloadUrl, fileName, cookie, userAgent, referer ->
+                        startDownload(
+                            url = downloadUrl,
+                            fileName = fileName,
+                            cookie = cookie,
+                            userAgent = userAgent,
+                            referer = referer
+                        )
                     }
                 )
             }
@@ -261,19 +291,14 @@ fun BrowserScreen(
                                     )
                                 }
                                 Button(onClick = {
-                                    val intent = Intent(context, DownloadService::class.java).apply {
-                                        action = DownloadService.ACTION_START
-                                        putExtra(DownloadService.EXTRA_TASK_ID, UUID.randomUUID().toString())
-                                        putExtra(DownloadService.EXTRA_URL, item.url)
-                                        putExtra(DownloadService.EXTRA_FILE_NAME, item.fileName ?: "download.bin")
-                                        putExtra(DownloadService.EXTRA_COOKIE, item.cookie)
-                                        putExtra(DownloadService.EXTRA_USER_AGENT, item.userAgent)
-                                        putExtra(DownloadService.EXTRA_REFERER, item.referer)
-                                    }
-                                    ContextCompat.startForegroundService(context, intent)
-                                    Toast.makeText(context, "Download started", Toast.LENGTH_SHORT).show()
                                     showSheet = false
-                                    onOpenDownloads()
+                                    startDownload(
+                                        url = item.url,
+                                        fileName = item.fileName ?: "download.bin",
+                                        cookie = item.cookie,
+                                        userAgent = item.userAgent,
+                                        referer = item.referer
+                                    )
                                 }) {
                                     Text("Download")
                                 }
