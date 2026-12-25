@@ -3,7 +3,6 @@ package com.fastbrowser.app.ui
 import android.content.Intent
 import android.util.Patterns
 import android.webkit.WebView
-import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.fastbrowser.app.browser.AdBlockFilter
 import com.fastbrowser.app.browser.FastWebView
 import com.fastbrowser.app.browser.RequestSniffer
@@ -57,7 +58,14 @@ import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun BrowserScreen(onOpenDownloads: () -> Unit = {}) {
+fun BrowserScreen(
+    isActive: Boolean = true,
+    browserSettings: BrowserSettings = BrowserSettings(),
+    adBlockFilter: AdBlockFilter = remember { AdBlockFilter(browserSettings.adBlockEnabled) },
+    onWebViewCreated: (WebView) -> Unit = {},
+    onOpenDownloads: () -> Unit = {},
+    onOpenSettings: () -> Unit = {}
+) {
     val context = LocalContext.current
     var currentUrl by remember { mutableStateOf("https://www.google.com") }
     var inputText by remember { mutableStateOf(currentUrl) }
@@ -66,7 +74,6 @@ fun BrowserScreen(onOpenDownloads: () -> Unit = {}) {
     var showSheet by remember { mutableStateOf(false) }
 
     val requestSniffer = remember { RequestSniffer() }
-    val adBlockFilter = remember { AdBlockFilter() }
     val detectedItems by requestSniffer.detectedItems.collectAsState()
     val focusManager = LocalFocusManager.current
 
@@ -78,7 +85,7 @@ fun BrowserScreen(onOpenDownloads: () -> Unit = {}) {
             if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
         } else {
             val query = URLEncoder.encode(raw, "UTF-8")
-            "https://www.google.com/search?q=$query"
+            browserSettings.searchEngine.searchUrlPrefix + query
         }
 
         if (resolvedUrl == currentUrl) {
@@ -121,14 +128,19 @@ fun BrowserScreen(onOpenDownloads: () -> Unit = {}) {
                     modifier = Modifier.weight(1f),
                     placeholder = { Text("Search or enter URL") },
                     singleLine = true,
+                    trailingIcon = {
+                        IconButton(onClick = { navigateToInput() }) {
+                            Icon(imageVector = Icons.Default.Search, contentDescription = "Go")
+                        }
+                    },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                     keyboardActions = KeyboardActions(onGo = { navigateToInput() })
                 )
-                IconButton(onClick = { navigateToInput() }) {
-                    Icon(imageVector = Icons.Default.Search, contentDescription = "Go")
-                }
                 IconButton(onClick = onOpenDownloads) {
                     Icon(imageVector = Icons.Default.Folder, contentDescription = "Downloads")
+                }
+                IconButton(onClick = onOpenSettings) {
+                    Icon(imageVector = Icons.Default.Settings, contentDescription = "Settings")
                 }
             }
 
@@ -144,6 +156,10 @@ fun BrowserScreen(onOpenDownloads: () -> Unit = {}) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
+                isActive = isActive,
+                javaScriptEnabled = browserSettings.javaScriptEnabled,
+                popupBlockEnabled = browserSettings.popupBlockEnabled,
+                desktopMode = browserSettings.desktopMode,
                 requestSniffer = requestSniffer,
                 adBlockFilter = adBlockFilter,
                 onUrlChange = { newUrl ->
@@ -151,7 +167,10 @@ fun BrowserScreen(onOpenDownloads: () -> Unit = {}) {
                     inputText = newUrl
                 },
                 onProgressChange = { progress = it },
-                onWebViewCreated = { webView = it }
+                onWebViewCreated = {
+                    webView = it
+                    onWebViewCreated(it)
+                }
             )
         }
     }

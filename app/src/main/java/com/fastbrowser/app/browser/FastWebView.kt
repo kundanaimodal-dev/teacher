@@ -2,6 +2,7 @@ package com.fastbrowser.app.browser
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.os.Message
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -18,13 +19,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 
-private class WebViewPageState(@Volatile var currentPageUrl: String)
+private const val DESKTOP_USER_AGENT =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+
+private class WebViewPageState(
+    @Volatile var currentPageUrl: String,
+    @Volatile var blockPopups: Boolean,
+    @Volatile var activeUserAgent: String,
+    var defaultMobileUserAgent: String = "",
+    var lastDesktopMode: Boolean = false,
+    var lastJsEnabled: Boolean = true
+)
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun FastWebView(
     url: String,
     modifier: Modifier = Modifier,
+    isActive: Boolean = true,
+    javaScriptEnabled: Boolean = true,
+    popupBlockEnabled: Boolean = true,
+    desktopMode: Boolean = false,
     requestSniffer: RequestSniffer = remember { RequestSniffer() },
     adBlockFilter: AdBlockFilter = remember { AdBlockFilter() },
     onUrlChange: (String) -> Unit = {},
@@ -34,9 +49,17 @@ fun FastWebView(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var canGoBack by remember { mutableStateOf(false) }
     var lastHandledUrl by remember { mutableStateOf(url) }
-    val pageState = remember { WebViewPageState(url) }
+    val pageState = remember {
+        WebViewPageState(
+            currentPageUrl = url,
+            blockPopups = popupBlockEnabled,
+            activeUserAgent = "",
+            lastDesktopMode = desktopMode,
+            lastJsEnabled = javaScriptEnabled
+        )
+    }
 
-    BackHandler(enabled = canGoBack) {
+    BackHandler(enabled = isActive && canGoBack) {
         webViewRef?.goBack()
     }
 
@@ -49,26 +72,34 @@ fun FastWebView(
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
 
+                val defaultUa = settings.userAgentString.orEmpty()
+                pageState.defaultMobileUserAgent = defaultUa
+                val resolvedUa = if (desktopMode) DESKTOP_USER_AGENT else defaultUa
+                pageState.activeUserAgent = resolvedUa
+
                 settings.apply {
-                    javaScriptEnabled = true
+                    this.javaScriptEnabled = javaScriptEnabled
                     domStorageEnabled = true
                     loadWithOverviewMode = true
                     useWideViewPort = true
                     builtInZoomControls = true
                     displayZoomControls = false
+                    userAgentString = resolvedUa
+                    javaScriptCanOpenWindowsAutomatically = !popupBlockEnabled
+                    setSupportMultipleWindows(popupBlockEnabled)
                 }
 
-                val cachedUserAgent = settings.userAgentString.orEmpty()
-
-                val cookieManager = CookieManager.getInstance()
-                cookieManager.setAcceptCookie(true)
-                cookieManager.setAcceptThirdPartyCookies(this, true)
+                CookieManager.getInstance().apply {
+                    setAcceptCookie(true)
+                    setAcceptThirdPartyCookies(this@apply, true)
+                }
 
                 setDownloadListener { downloadUrl, userAgent, contentDisposition, mimetype, _ ->
                     if (!downloadUrl.isNullOrBlank()) {
                         requestSniffer.onDownloadDetected(
                             url = downloadUrl,
-                            userAgent = userAgent?.ifBlank { cachedUserAgent } ?: cachedUserAgent,
+                            userAgent = userAgent?.ifBlank { pageState.activeUserAgent }
+                                ?: pageState.activeUserAgent,
                             contentDisposition = contentDisposition,
                             mimetype = mimetype,
                             referer = pageState.currentPageUrl
@@ -80,7 +111,16 @@ fun FastWebView(
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
                         request: WebResourceRequest?
-                    ): Boolean = false
+                    ): Boolean {
+                        val reqUrl = request?.url?.toString().orEmpty()
+                        if (!reqUrl.startsWith("http://") && !reqUrl.startsWith("https://")) {
+                            return true
+                        }
+                        if (adBlockFilter.shouldBlock(reqUrl)) {
+                            return true
+                        }
+                        return false
+                    }
 
                     override fun shouldInterceptRequest(
                         view: WebView?,
@@ -93,7 +133,7 @@ fun FastWebView(
                         }
                         requestSniffer.inspectRequest(
                             request = req,
-                            fallbackUserAgent = cachedUserAgent,
+                            fallbackUserAgent = pageState.activeUserAgent,
                             fallbackReferer = pageState.currentPageUrl
                         )
                         return super.shouldInterceptRequest(view, request)
@@ -112,6 +152,9 @@ fun FastWebView(
                     override fun onPageFinished(view: WebView?, finishedUrl: String?) {
                         super.onPageFinished(view, finishedUrl)
                         canGoBack = view?.canGoBack() == true
+                        if (adBlockFilter.enabled && pageState.lastJsEnabled) {
+                            view?.evaluateJavascript(adBlockFilter.cosmeticBlockScript(), null)
+                        }
                     }
                 }
 
@@ -119,6 +162,24 @@ fun FastWebView(
                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
                         super.onProgressChanged(view, newProgress)
                         onProgressChange(newProgress)
+                    }
+
+                    override fun onCreateWindow(
+                        view: WebView?,
+                        isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: Message?
+                    ): Boolean {
+                        if (!pageState.blockPopups) return false
+                        if (!isUserGesture) return false
+                        val hitUrl = view?.hitTestResult?.extra
+                        if (!hitUrl.isNullOrBlank() &&
+                            (hitUrl.startsWith("http://") || hitUrl.startsWith("https://")) &&
+                            !adBlockFilter.shouldBlock(hitUrl)
+                        ) {
+                            view.loadUrl(hitUrl)
+                        }
+                        return false
                     }
                 }
 
@@ -129,11 +190,36 @@ fun FastWebView(
             }
         },
         update = { webView ->
+            pageState.blockPopups = popupBlockEnabled
+            webView.settings.javaScriptCanOpenWindowsAutomatically = !popupBlockEnabled
+            webView.settings.setSupportMultipleWindows(popupBlockEnabled)
+
+            var needsReload = false
+
+            if (pageState.lastJsEnabled != javaScriptEnabled) {
+                pageState.lastJsEnabled = javaScriptEnabled
+                webView.settings.javaScriptEnabled = javaScriptEnabled
+                needsReload = true
+            }
+
+            if (pageState.lastDesktopMode != desktopMode) {
+                pageState.lastDesktopMode = desktopMode
+                val newUa = if (desktopMode) DESKTOP_USER_AGENT else pageState.defaultMobileUserAgent
+                pageState.activeUserAgent = newUa
+                webView.settings.userAgentString = newUa
+                needsReload = true
+            }
+
             if (url.isNotBlank() && url != lastHandledUrl) {
                 lastHandledUrl = url
                 if (webView.url != url) {
                     webView.loadUrl(url)
+                    needsReload = false
                 }
+            }
+
+            if (needsReload) {
+                webView.reload()
             }
         }
     )
