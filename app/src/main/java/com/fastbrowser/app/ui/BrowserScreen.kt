@@ -3,6 +3,7 @@ package com.fastbrowser.app.ui
 import android.content.Intent
 import android.util.Patterns
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -270,7 +271,9 @@ fun BrowserScreen(
                                         putExtra(DownloadService.EXTRA_REFERER, item.referer)
                                     }
                                     ContextCompat.startForegroundService(context, intent)
+                                    Toast.makeText(context, "Download started", Toast.LENGTH_SHORT).show()
                                     showSheet = false
+                                    onOpenDownloads()
                                 }) {
                                     Text("Download")
                                 }
