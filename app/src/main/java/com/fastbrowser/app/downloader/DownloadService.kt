@@ -87,8 +87,13 @@ class DownloadService : Service() {
             ACTION_PAUSE -> {
                 val id = intent.getStringExtra(EXTRA_TASK_ID)
                 if (!id.isNullOrBlank()) {
-                    pausedFlags[id] = true
-                    updateTaskStatus(id, DownloadStatus.PAUSED)
+                    val existing = _tasks.value.find { it.id == id }
+                    if (existing != null &&
+                        (existing.status == DownloadStatus.DOWNLOADING || existing.status == DownloadStatus.QUEUED)
+                    ) {
+                        pausedFlags[id] = true
+                        updateTaskStatus(id, DownloadStatus.PAUSED)
+                    }
                 }
                 stopForegroundIfIdle()
             }
@@ -130,17 +135,45 @@ class DownloadService : Service() {
 
     private fun startDownloadJob(task: DownloadTask) {
         activeJobs.remove(task.id)?.cancel()
-        updateTaskStatus(task.id, DownloadStatus.DOWNLOADING)
+        _tasks.update { list ->
+            list.map {
+                if (it.id == task.id) {
+                    it.copy(
+                        status = DownloadStatus.DOWNLOADING,
+                        mergedChunksCount = 0,
+                        mergeProgressBytes = 0L
+                    )
+                } else {
+                    it
+                }
+            }
+        }
 
         lateinit var launchedJob: Job
         launchedJob = serviceScope.launch {
             val resultStatus = segmentWorker.download(
                 task = task,
                 isPaused = { pausedFlags[task.id] == true },
-                onProgress = { downloaded, total ->
-                    updateTaskProgress(task.id, downloaded, total)
-                    val percent = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else 0
+                onProgress = { downloaded, total, chunks ->
+                    updateTaskProgress(task.id, downloaded, total, chunks)
+                    val percent = if (total > 0L) {
+                        ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                    } else {
+                        0
+                    }
                     updateNotificationThrottled("Downloading ${task.fileName}", percent)
+                },
+                onMergeProgress = { mergedChunks, totalChunks, mergedBytes, totalBytes, chunks ->
+                    updateTaskMerging(task.id, mergedChunks, mergedBytes, totalBytes, chunks)
+                    val percent = if (totalBytes > 0L) {
+                        ((mergedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                    } else {
+                        0
+                    }
+                    updateNotificationThrottled(
+                        "Merging ${task.fileName} ($mergedChunks/$totalChunks)",
+                        percent
+                    )
                 }
             )
             if (activeJobs[task.id] == launchedJob) {
@@ -154,7 +187,9 @@ class DownloadService : Service() {
 
     private fun stopForegroundIfIdle() {
         val hasRunning = _tasks.value.any {
-            it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED
+            it.status == DownloadStatus.DOWNLOADING ||
+                it.status == DownloadStatus.QUEUED ||
+                it.status == DownloadStatus.MERGING
         }
         if (!hasRunning && activeJobs.isEmpty()) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -162,10 +197,48 @@ class DownloadService : Service() {
         }
     }
 
-    private fun updateTaskProgress(id: String, downloaded: Long, total: Long) {
+    private fun updateTaskProgress(
+        id: String,
+        downloaded: Long,
+        total: Long,
+        chunks: List<ChunkProgress>
+    ) {
         _tasks.update { list ->
             list.map {
-                if (it.id == id) it.copy(downloadedBytes = downloaded, totalBytes = total) else it
+                if (it.id == id) {
+                    it.copy(
+                        downloadedBytes = downloaded,
+                        totalBytes = total,
+                        chunks = chunks
+                    )
+                } else {
+                    it
+                }
+            }
+        }
+    }
+
+    private fun updateTaskMerging(
+        id: String,
+        mergedChunks: Int,
+        mergedBytes: Long,
+        total: Long,
+        chunks: List<ChunkProgress>
+    ) {
+        _tasks.update { list ->
+            list.map {
+                if (it.id == id) {
+                    it.copy(
+                        status = DownloadStatus.MERGING,
+                        downloadedBytes = if (total > 0L) total else it.downloadedBytes,
+                        totalBytes = if (total > 0L) total else it.totalBytes,
+                        mergedChunksCount = mergedChunks,
+                        mergeProgressBytes = mergedBytes,
+                        chunks = chunks
+                    )
+                } else {
+                    it
+                }
             }
         }
     }
