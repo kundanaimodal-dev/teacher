@@ -44,6 +44,7 @@ fun FastWebView(
     adBlockFilter: AdBlockFilter = remember { AdBlockFilter() },
     onUrlChange: (String) -> Unit = {},
     onPageVisited: (url: String, title: String) -> Unit = { _, _ -> },
+    onDownloadDetected: () -> Unit = {},
     onProgressChange: (Int) -> Unit = {},
     onWebViewCreated: (WebView) -> Unit = {}
 ) {
@@ -107,6 +108,7 @@ fun FastWebView(
                             mimetype = mimetype,
                             referer = pageState.currentPageUrl
                         )
+                        onDownloadDetected()
                     }
                 }
 
@@ -124,7 +126,11 @@ fun FastWebView(
                             return true
                         }
                         if (pageState.blockPopups && !req.hasGesture() &&
-                            adBlockFilter.isBlockedOrSuspiciousRedirect(reqUrl, pageState.currentPageUrl)
+                            adBlockFilter.isBlockedOrSuspiciousPopup(
+                                targetUrl = reqUrl,
+                                currentPageUrl = pageState.currentPageUrl,
+                                isFromAnchorTap = false
+                            )
                         ) {
                             return true
                         }
@@ -138,6 +144,11 @@ fun FastWebView(
                         val req = request ?: return super.shouldInterceptRequest(view, request)
                         val reqUrl = req.url?.toString().orEmpty()
                         if (adBlockFilter.shouldBlock(reqUrl)) {
+                            return adBlockFilter.emptyResponse()
+                        }
+                        if (!req.isForMainFrame &&
+                            adBlockFilter.isThirdPartyAdResource(reqUrl, pageState.currentPageUrl)
+                        ) {
                             return adBlockFilter.emptyResponse()
                         }
                         requestSniffer.inspectRequest(
@@ -195,6 +206,12 @@ fun FastWebView(
                             return false
                         }
                         val mainWebView = view ?: return false
+                        val hitType = mainWebView.hitTestResult?.type ?: WebView.HitTestResult.UNKNOWN_TYPE
+                        val isFromAnchorTap = hitType == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                            hitType == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+
+                        // If user tapped a non-link element (e.g. click-hijack listener on div/body),
+                        // only allow if we verify it's a legitimate same-site or download target.
                         val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
 
                         val tempWebView = WebView(mainWebView.context)
@@ -209,7 +226,7 @@ fun FastWebView(
                             }
                         }
 
-                        fun handleTargetUrl(rawUrl: String?) {
+                        fun handleTargetUrl(rawUrl: String?, isDirectDownload: Boolean = false) {
                             if (handled) return
                             val targetUrl = rawUrl?.trim().orEmpty()
                             if (targetUrl.isBlank() || targetUrl == "about:blank") return
@@ -220,12 +237,18 @@ fun FastWebView(
                                 return
                             }
                             if (pageState.blockPopups &&
-                                adBlockFilter.isBlockedOrSuspiciousRedirect(targetUrl, pageState.currentPageUrl)
+                                adBlockFilter.isBlockedOrSuspiciousPopup(
+                                    targetUrl = targetUrl,
+                                    currentPageUrl = pageState.currentPageUrl,
+                                    isFromAnchorTap = isFromAnchorTap
+                                )
                             ) {
                                 return
                             }
-                            mainWebView.post {
-                                mainWebView.loadUrl(targetUrl)
+                            if (!isDirectDownload) {
+                                mainWebView.post {
+                                    mainWebView.loadUrl(targetUrl)
+                                }
                             }
                         }
 
@@ -253,8 +276,9 @@ fun FastWebView(
                                     mimetype = mimetype,
                                     referer = pageState.currentPageUrl
                                 )
+                                mainWebView.post { onDownloadDetected() }
                             }
-                            handleTargetUrl(downloadUrl)
+                            handleTargetUrl(downloadUrl, isDirectDownload = true)
                         }
 
                         mainWebView.postDelayed({

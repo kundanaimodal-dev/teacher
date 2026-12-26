@@ -271,6 +271,7 @@ fun BrowserScreen(
                         }
                         historyItems = HistoryStore.recordVisit(context, pageTitle, visitedUrl)
                     },
+                    onDownloadDetected = { showSheet = true },
                     onProgressChange = { progress = it },
                     onWebViewCreated = {
                         webView = it

@@ -18,9 +18,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import okhttp3.dnsoverhttps.DnsOverHttps
 import java.io.File
 import java.io.FileInputStream
@@ -57,29 +59,60 @@ class SegmentWorker(
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
     ): DownloadStatus = withContext(Dispatchers.IO) {
         try {
-            val (supportsRanges, contentLength) = probeServer(task)
+            // Single GET Range=0-0 probe: resolves final CDN URL, checks 206 support, and reuses 200 stream directly
+            val probeCall = client.newCall(
+                buildRequest(task.url, task.headers)
+                    .addHeader("Range", "bytes=0-0")
+                    .build()
+            )
+            val probeResponse = probeCall.execute()
 
-            if (supportsRanges && contentLength >= minSegmentedBytes) {
-                try {
-                    downloadSegmented(
-                        task = task,
-                        totalBytes = contentLength,
-                        isPaused = isPaused,
-                        onProgress = onProgress
-                    )
-                } catch (_: RangeNotSupportedException) {
-                    File(context.cacheDir, "dl_${task.id}").deleteRecursively()
-                    downloadSingleStream(
-                        task = task,
-                        totalBytes = contentLength,
+            if (probeResponse.code == 206) {
+                val resolvedUrl = probeResponse.request.url.toString()
+                val contentRange = probeResponse.header("Content-Range").orEmpty()
+                val totalBytes = contentRange.substringAfterLast('/', "").toLongOrNull() ?: -1L
+                probeResponse.close()
+
+                if (totalBytes >= minSegmentedBytes) {
+                    return@withContext try {
+                        downloadSegmented(
+                            task = task.copy(url = resolvedUrl),
+                            totalBytes = totalBytes,
+                            isPaused = isPaused,
+                            onProgress = onProgress
+                        )
+                    } catch (_: RangeNotSupportedException) {
+                        File(context.cacheDir, "dl_${task.id}").deleteRecursively()
+                        downloadSingleStream(
+                            task = task,
+                            totalBytes = totalBytes,
+                            isPaused = isPaused,
+                            onProgress = onProgress
+                        )
+                    }
+                } else {
+                    return@withContext downloadSingleStream(
+                        task = task.copy(url = resolvedUrl),
+                        totalBytes = totalBytes,
                         isPaused = isPaused,
                         onProgress = onProgress
                     )
                 }
-            } else {
-                downloadSingleStream(
+            } else if (probeResponse.isSuccessful) {
+                // Server returned 200 OK instead of 206 — stream this exact response directly without reopening
+                return@withContext streamSingleResponse(
                     task = task,
-                    totalBytes = contentLength,
+                    response = probeResponse,
+                    knownTotalBytes = probeResponse.header("Content-Length")?.toLongOrNull() ?: -1L,
+                    isPaused = isPaused,
+                    onProgress = onProgress
+                )
+            } else {
+                probeResponse.close()
+                // Fallback clean GET (without Range header) in case server rejected Range probe
+                return@withContext downloadSingleStream(
+                    task = task,
+                    totalBytes = -1L,
                     isPaused = isPaused,
                     onProgress = onProgress
                 )
@@ -95,49 +128,6 @@ class SegmentWorker(
     fun cleanup(taskId: String) {
         File(context.cacheDir, "dl_$taskId").deleteRecursively()
         File(context.cacheDir, "single_$taskId.part").delete()
-    }
-
-    private fun probeServer(task: DownloadTask): Pair<Boolean, Long> {
-        // 1. Try HEAD first
-        val headResult = runCatching {
-            val headRequest = buildRequest(task.url, task.headers)
-                .head()
-                .build()
-
-            client.newCall(headRequest).execute().use { response ->
-                if (!response.isSuccessful) return@runCatching null
-                val acceptRanges = response.header("Accept-Ranges").orEmpty()
-                val contentLength = response.header("Content-Length")?.toLongOrNull() ?: -1L
-                val supportsRanges = acceptRanges.contains("bytes", ignoreCase = true) && contentLength > 0L
-                if (supportsRanges) supportsRanges to contentLength else null
-            }
-        }.getOrNull()
-
-        if (headResult != null) return headResult
-
-        // 2. Fallback: tiny GET Range=0-0 probe (many mirrors reject HEAD or omit Accept-Ranges on HEAD)
-        return runCatching {
-            val rangeProbe = buildRequest(task.url, task.headers)
-                .addHeader("Range", "bytes=0-0")
-                .build()
-
-            client.newCall(rangeProbe).execute().use { response ->
-                if (response.code == 206) {
-                    val contentRange = response.header("Content-Range").orEmpty()
-                    val totalFromRange = contentRange.substringAfterLast('/', "").toLongOrNull() ?: -1L
-                    if (totalFromRange > 0L) {
-                        true to totalFromRange
-                    } else {
-                        false to -1L
-                    }
-                } else if (response.isSuccessful) {
-                    val contentLength = response.header("Content-Length")?.toLongOrNull() ?: -1L
-                    false to contentLength
-                } else {
-                    false to -1L
-                }
-            }
-        }.getOrDefault(false to -1L)
     }
 
     private suspend fun downloadSegmented(
@@ -325,10 +315,8 @@ class SegmentWorker(
                 if (isPaused()) break
 
                 if (refreshTriggered.get()) {
-                    // Expected 10s connection cut & resume — reconnect immediately with fresh Range
                     if (bytesThisAttempt > 0L) consecutiveErrors = 0
                 } else if (stallTriggered.get()) {
-                    // 5s zero-byte stall watchdog triggered — reconnect immediately
                     if (bytesThisAttempt > 0L) consecutiveErrors = 0 else consecutiveErrors++
                     if (consecutiveErrors > maxConsecutiveErrors) throw e
                     delay(minOf(consecutiveErrors * 300L, 2000L))
@@ -349,13 +337,8 @@ class SegmentWorker(
         isPaused: () -> Boolean,
         onProgress: (Long, Long) -> Unit
     ): DownloadStatus = coroutineScope {
-        val tempFile = File(context.cacheDir, "single_${task.id}.part")
-        val lastEmitMs = AtomicLong(0L)
-
         val request = buildRequest(task.url, task.headers).build()
         val activeCall = client.newCall(request)
-        var resolvedTotal = totalBytes
-        var downloaded = 0L
 
         val watcher = launch(Dispatchers.IO) {
             while (isActive) {
@@ -368,9 +351,41 @@ class SegmentWorker(
         }
 
         try {
-            activeCall.execute().use { response ->
-                if (!response.isSuccessful) return@coroutineScope DownloadStatus.FAILED
-                val body = response.body ?: return@coroutineScope DownloadStatus.FAILED
+            val response = activeCall.execute()
+            streamSingleResponse(task, response, totalBytes, isPaused, onProgress)
+        } catch (e: IOException) {
+            if (isPaused()) DownloadStatus.PAUSED else throw e
+        } finally {
+            watcher.cancel()
+        }
+    }
+
+    private suspend fun streamSingleResponse(
+        task: DownloadTask,
+        response: Response,
+        knownTotalBytes: Long,
+        isPaused: () -> Boolean,
+        onProgress: (Long, Long) -> Unit
+    ): DownloadStatus = coroutineScope {
+        val tempFile = File(context.cacheDir, "single_${task.id}.part")
+        val lastEmitMs = AtomicLong(0L)
+        var resolvedTotal = knownTotalBytes
+        var downloaded = 0L
+
+        val watcher = launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(250L)
+                if (isPaused()) {
+                    runCatching { response.close() }
+                    break
+                }
+            }
+        }
+
+        try {
+            response.use { res ->
+                if (!res.isSuccessful) return@coroutineScope DownloadStatus.FAILED
+                val body = res.body ?: return@coroutineScope DownloadStatus.FAILED
                 if (resolvedTotal <= 0L) {
                     resolvedTotal = body.contentLength()
                 }
@@ -534,8 +549,8 @@ class SegmentWorker(
                 .retryOnConnectionFailure(true)
 
             val bootstrapClient = baseBuilder.build()
-            runCatching {
-                val cloudflareDns = DnsOverHttps.Builder()
+            val dohClient = runCatching {
+                DnsOverHttps.Builder()
                     .client(bootstrapClient)
                     .url("https://cloudflare-dns.com/dns-query".toHttpUrl())
                     .bootstrapDnsHosts(
@@ -543,7 +558,20 @@ class SegmentWorker(
                         InetAddress.getByName("1.0.0.1")
                     )
                     .build()
-                return baseBuilder.dns(cloudflareDns).build()
+            }.getOrNull()
+
+            if (dohClient != null) {
+                // Use system DNS first for nearest local CDN edge IP, with Cloudflare DoH fallback
+                val hybridDns = object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> {
+                        return try {
+                            Dns.SYSTEM.lookup(hostname)
+                        } catch (_: Exception) {
+                            dohClient.lookup(hostname)
+                        }
+                    }
+                }
+                return baseBuilder.dns(hybridDns).build()
             }
 
             return bootstrapClient

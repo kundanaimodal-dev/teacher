@@ -144,6 +144,16 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         "zeroredirect.com",
         "ebocornac.com",
         "dtscout.com",
+        "ouo.io",
+        "ouo.press",
+        "sh.st",
+        "shorte.st",
+        "linkshrink.net",
+        "adf.ly",
+        "bc.vc",
+        "adkeeper.com",
+        "adskeeper.com",
+        "adskeeper.co.uk",
 
         // Native & Programmatic Ad Networks
         "mgid.com",
@@ -271,7 +281,9 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         "adspyglass",
         "adtng",
         "adcash",
-        "adserver"
+        "adserver",
+        "adkeeper",
+        "adskeeper"
     )
 
     private val blockedUrlPatterns = listOf(
@@ -285,45 +297,72 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         "/vast.xml",
         "/adsystem/",
         "/bannerads/",
-        "/pop.js"
+        "/pop.js",
+        "/invoke.js",
+        "/show_ads.js",
+        "zoneid=",
+        "atoptions"
+    )
+
+    private val suspiciousThirdPartyScriptPatterns = listOf(
+        "/ads.js",
+        "/ad.js",
+        "/advert",
+        "/pop.js",
+        "/popup",
+        "/popunder",
+        "/native.js",
+        "/banner",
+        "/tracker",
+        "/analytics.js",
+        "/gtag/js",
+        "/gtm.js",
+        "/fbevents.js"
+    )
+
+    private val suspiciousAdTlds = setOf(
+        "xyz", "top", "click", "icu", "buzz", "cfd", "sbs",
+        "cyou", "monster", "rest", "fun", "online", "site", "shop"
     )
 
     fun initAndSyncCache(context: Context) {
         if (!cacheInitialized.compareAndSet(false, true)) return
         val cacheFile = File(context.applicationContext.filesDir, HOSTS_CACHE_FILE)
 
-        // Load cached hosts quickly if present
         if (cacheFile.exists()) {
             loadHostsFromFile(cacheFile)
         }
 
-        // Refresh in background once every 24h; fails silently when offline
         val ageMs = System.currentTimeMillis() - cacheFile.lastModified()
         if (!cacheFile.exists() || ageMs > TimeUnit.HOURS.toMillis(24)) {
             scope.launch {
-                runCatching {
-                    val conn = (URL(REMOTE_HOSTS_URL).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 8000
-                        readTimeout = 8000
-                    }
-                    conn.inputStream.bufferedReader().use { reader ->
-                        val parsed = HashSet<String>(4096)
-                        reader.forEachLine { line ->
-                            val trimmed = line.trim()
-                            if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
-                                val parts = trimmed.split(Regex("\\s+"))
-                                val host = parts.lastOrNull()?.lowercase()
-                                if (!host.isNullOrBlank() && host != "localhost" && !isSafeHost(host)) {
-                                    parsed.add(host)
+                val collected = HashSet<String>(8192)
+                REMOTE_HOSTS_URLS.forEach { sourceUrl ->
+                    runCatching {
+                        val conn = (URL(sourceUrl).openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 8000
+                            readTimeout = 8000
+                        }
+                        conn.inputStream.bufferedReader().use { reader ->
+                            reader.forEachLine { line ->
+                                val trimmed = line.trim()
+                                if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+                                    val parts = trimmed.split(Regex("\\s+"))
+                                    val host = parts.lastOrNull()?.lowercase()
+                                    if (!host.isNullOrBlank() && host != "localhost" &&
+                                        host != "0.0.0.0" && !isSafeHost(host)
+                                    ) {
+                                        collected.add(host)
+                                    }
                                 }
                             }
                         }
-                        if (parsed.isNotEmpty()) {
-                            cacheFile.writeText(parsed.joinToString("\n"))
-                            remoteHosts.addAll(parsed)
-                        }
+                        conn.disconnect()
                     }
-                    conn.disconnect()
+                }
+                if (collected.isNotEmpty()) {
+                    runCatching { cacheFile.writeText(collected.joinToString("\n")) }
+                    remoteHosts.addAll(collected)
                 }
             }
         }
@@ -371,13 +410,52 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         return false
     }
 
-    fun isBlockedOrSuspiciousRedirect(targetUrl: String, currentPageUrl: String): Boolean {
+    fun isThirdPartyAdResource(url: String, currentPageUrl: String): Boolean {
+        if (!enabled || url.isBlank()) return false
+        if (shouldBlock(url)) return true
+
+        val lowerUrl = url.lowercase()
+        val host = Uri.parse(lowerUrl).host ?: return false
+        if (isSafeHost(host)) return false
+
+        val currentHost = Uri.parse(currentPageUrl.lowercase()).host
+        val isCrossDomain = !currentHost.isNullOrBlank() &&
+            host != currentHost &&
+            !host.endsWith(".$currentHost") &&
+            !currentHost.endsWith(".$host")
+
+        if (!isCrossDomain) return false
+
+        val matchesAdResource = suspiciousThirdPartyScriptPatterns.any { pattern ->
+            lowerUrl.contains(pattern)
+        }
+        if (matchesAdResource) {
+            _blockedCount.update { it + 1 }
+            return true
+        }
+        return false
+    }
+
+    fun isBlockedOrSuspiciousPopup(
+        targetUrl: String,
+        currentPageUrl: String,
+        isFromAnchorTap: Boolean
+    ): Boolean {
         if (!enabled) return false
         if (shouldBlock(targetUrl)) return true
 
         val targetUri = Uri.parse(targetUrl.lowercase())
         val targetHost = targetUri.host ?: return false
         if (isSafeHost(targetHost)) return false
+
+        // Direct media files should not be blocked as popups
+        val cleanPath = targetUri.path.orEmpty().lowercase()
+        if (cleanPath.endsWith(".mp4") || cleanPath.endsWith(".mkv") ||
+            cleanPath.endsWith(".apk") || cleanPath.endsWith(".zip") ||
+            cleanPath.endsWith(".pdf") || cleanPath.endsWith(".m3u8")
+        ) {
+            return false
+        }
 
         val currentHost = Uri.parse(currentPageUrl.lowercase()).host
         val isCrossDomain = !currentHost.isNullOrBlank() &&
@@ -387,15 +465,21 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
 
         if (!isCrossDomain) return false
 
-        // Catch obvious rotating popunder tracker URLs carrying zone/click tracker params
-        val query = targetUri.query.orEmpty()
-        val hasAdTrackerParams = (query.contains("zoneid=") || query.contains("clickid=") ||
-            query.contains("subid=") || query.contains("pop=")) &&
-            (targetHost.endsWith(".xyz") || targetHost.endsWith(".top") ||
-                targetHost.endsWith(".click") || targetHost.endsWith(".icu") ||
-                targetHost.endsWith(".buzz"))
+        // If user did NOT tap a real <a> link (click-hijack on body/div/script), block cross-domain popups
+        if (!isFromAnchorTap) {
+            _blockedCount.update { it + 1 }
+            return true
+        }
 
-        if (hasAdTrackerParams) {
+        val query = targetUri.query.orEmpty()
+        val tld = targetHost.substringAfterLast('.', "")
+        val hasTrackerQuery = query.contains("zoneid=") || query.contains("clickid=") ||
+            query.contains("subid=") || query.contains("pop=") ||
+            query.contains("aff_id=") || query.contains("bannerid=")
+        val hasAdRedirectPath = cleanPath.contains("/afu") || cleanPath.contains("/pop") ||
+            cleanPath.contains("/clk") || cleanPath.contains("/jump")
+
+        if (hasTrackerQuery || hasAdRedirectPath || (tld in suspiciousAdTlds && query.length > 25)) {
             _blockedCount.update { it + 1 }
             return true
         }
@@ -412,7 +496,7 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         return false
     }
 
-    private fun isSafeHost(host: String): Boolean {
+    fun isSafeHost(host: String): Boolean {
         return safeHostKeywords.any { safe ->
             host == safe || host.endsWith(".$safe") || host.contains(safe)
         }
@@ -427,36 +511,37 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
     }
 
     fun antiAdEarlyScript(blockPopups: Boolean): String {
-        val blockWindowOpen = if (blockPopups) {
-            """
+        if (!blockPopups) return ""
+        return """
             (function() {
                 if (window.__fastBrowserPopupGuard) return;
                 window.__fastBrowserPopupGuard = true;
                 var origOpen = window.open;
-                var lastOpenAt = 0;
+                var safeHosts = ['hubcloud', 'hubdrive', 'gdflix', 'filepress', 'pixeldrain',
+                    'buzzheavier', 'gofile', 'mediafire', 'mega.nz', 'google.com', 'indown'];
                 window.open = function(url, target, features) {
-                    var now = Date.now();
-                    var u = (url || '').toString().toLowerCase();
-                    if (!u || u === 'about:blank' || u.indexOf('javascript:') === 0) {
+                    var u = (url || '').toString().trim();
+                    var lower = u.toLowerCase();
+                    if (!lower || lower === 'about:blank' || lower.indexOf('javascript:') === 0) {
                         return null;
                     }
-                    if (u.indexOf('pop') !== -1 || u.indexOf('adsterra') !== -1 ||
-                        u.indexOf('propeller') !== -1 || u.indexOf('exoclick') !== -1 ||
-                        u.indexOf('onclk') !== -1 || u.indexOf('doubleclick') !== -1) {
+                    try {
+                        var parsed = new URL(u, window.location.href);
+                        var isSameHost = parsed.hostname === window.location.hostname;
+                        var isSafe = safeHosts.some(function(k) {
+                            return parsed.hostname.indexOf(k) !== -1;
+                        });
+                        var isMedia = /\.(mp4|mkv|m3u8|zip|apk|pdf)(\?|$)/i.test(parsed.pathname);
+                        if (!isSameHost && !isSafe && !isMedia) {
+                            return null;
+                        }
+                    } catch (e) {
                         return null;
                     }
-                    if (now - lastOpenAt < 800) {
-                        return null;
-                    }
-                    lastOpenAt = now;
                     return origOpen ? origOpen.call(window, url, target, features) : null;
                 };
             })();
-            """.trimIndent()
-        } else {
-            ""
-        }
-        return blockWindowOpen
+        """.trimIndent()
     }
 
     fun cosmeticBlockScript(): String {
@@ -477,6 +562,9 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
                         iframe[src*="propeller"],
                         iframe[src*="realsrv"],
                         iframe[src*="tsyndicate"],
+                        iframe[src*="highperformanceformat"],
+                        iframe[src*="effectivegatecpm"],
+                        iframe[src*="profitablegatecpm"],
                         .adsbygoogle,
                         .ad-banner,
                         .ad-container,
@@ -490,27 +578,51 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
                     (document.head || document.documentElement).appendChild(style);
                 }
 
-                // Disable invisible full-screen click-hijack overlays without touching real buttons
-                var vw = window.innerWidth || document.documentElement.clientWidth;
-                var vh = window.innerHeight || document.documentElement.clientHeight;
-                var nodes = document.querySelectorAll('div, a, section, aside');
-                for (var i = 0; i < nodes.length; i++) {
-                    var el = nodes[i];
-                    var cs = window.getComputedStyle(el);
-                    if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
-                    var z = parseInt(cs.zIndex, 10);
-                    if (isNaN(z) || z < 500) continue;
-                    var rect = el.getBoundingClientRect();
-                    if (rect.width < vw * 0.75 || rect.height < vh * 0.75) continue;
-                    var hasInteractive = el.querySelector('button, input, video, a[href], form');
-                    var textLen = (el.innerText || '').trim().length;
-                    var isTransparent = cs.opacity === '0' ||
-                        cs.backgroundColor === 'transparent' ||
-                        cs.backgroundColor === 'rgba(0, 0, 0, 0)';
-                    if (isTransparent && !hasInteractive && textLen === 0) {
-                        el.style.pointerEvents = 'none';
-                        el.style.display = 'none';
+                function cleanAdOverlays() {
+                    var vw = window.innerWidth || document.documentElement.clientWidth;
+                    var vh = window.innerHeight || document.documentElement.clientHeight;
+                    var nodes = document.querySelectorAll('div, a, section, aside, iframe');
+                    for (var i = 0; i < nodes.length; i++) {
+                        var el = nodes[i];
+                        if (el.tagName === 'IFRAME') {
+                            var src = (el.getAttribute('src') || '').toLowerCase();
+                            if (!src || src === 'about:blank' || src.indexOf('pop') !== -1 ||
+                                src.indexOf('adsterra') !== -1 || src.indexOf('exoclick') !== -1) {
+                                var r = el.getBoundingClientRect();
+                                if (r.width <= 2 || r.height <= 2 || r.width >= vw * 0.75) {
+                                    el.style.display = 'none';
+                                    el.style.pointerEvents = 'none';
+                                }
+                            }
+                            continue;
+                        }
+                        var cs = window.getComputedStyle(el);
+                        if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+                        var z = parseInt(cs.zIndex, 10);
+                        if (isNaN(z) || z < 100) continue;
+                        var rect = el.getBoundingClientRect();
+                        if (rect.width < vw * 0.65 || rect.height < vh * 0.65) continue;
+                        var hasInteractive = el.querySelector('button, input, video, a[href], form');
+                        var textLen = (el.innerText || '').trim().length;
+                        var isTransparent = cs.opacity === '0' ||
+                            cs.backgroundColor === 'transparent' ||
+                            cs.backgroundColor === 'rgba(0, 0, 0, 0)';
+                        if (isTransparent && !hasInteractive && textLen === 0) {
+                            el.style.pointerEvents = 'none';
+                            el.style.display = 'none';
+                        }
                     }
+                }
+
+                cleanAdOverlays();
+                if (!window.__fastBrowserAdObserver && window.MutationObserver && document.body) {
+                    window.__fastBrowserAdObserver = new MutationObserver(function() {
+                        cleanAdOverlays();
+                    });
+                    window.__fastBrowserAdObserver.observe(document.body, {
+                        childList: true,
+                        subtree: true
+                    });
                 }
             })();
         """.trimIndent()
@@ -518,7 +630,9 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
 
     companion object {
         private const val HOSTS_CACHE_FILE = "adblock_hosts.txt"
-        private const val REMOTE_HOSTS_URL =
-            "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext"
+        private val REMOTE_HOSTS_URLS = listOf(
+            "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
+            "https://adaway.org/hosts.txt"
+        )
     }
 }
