@@ -23,7 +23,9 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicIntegerArray
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicLongArray
 
 class SegmentWorker(
     private val context: Context,
@@ -31,7 +33,7 @@ class SegmentWorker(
 ) {
     private val segmentCount = 16
     private val minSegmentedBytes = 64 * 1024L
-    private val progressThrottleMs = 250L
+    private val progressThrottleMs = 200L
     private val ioBufferSize = 64 * 1024
     private val reconnectIntervalMs = 15_000L
     private val maxSegmentRetries = 3
@@ -41,7 +43,14 @@ class SegmentWorker(
     suspend fun download(
         task: DownloadTask,
         isPaused: () -> Boolean,
-        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+        onProgress: (downloadedBytes: Long, totalBytes: Long, chunks: List<ChunkProgress>) -> Unit,
+        onMergeProgress: (
+            mergedChunks: Int,
+            totalChunks: Int,
+            mergedBytes: Long,
+            totalBytes: Long,
+            chunks: List<ChunkProgress>
+        ) -> Unit
     ): DownloadStatus = withContext(Dispatchers.IO) {
         try {
             val (supportsRanges, contentLength) = probeServer(task)
@@ -52,7 +61,8 @@ class SegmentWorker(
                         task = task,
                         totalBytes = contentLength,
                         isPaused = isPaused,
-                        onProgress = onProgress
+                        onProgress = onProgress,
+                        onMergeProgress = onMergeProgress
                     )
                 } catch (_: RangeNotSupportedException) {
                     File(context.cacheDir, "dl_${task.id}").deleteRecursively()
@@ -60,7 +70,8 @@ class SegmentWorker(
                         task = task,
                         totalBytes = contentLength,
                         isPaused = isPaused,
-                        onProgress = onProgress
+                        onProgress = onProgress,
+                        onMergeProgress = onMergeProgress
                     )
                 }
             } else {
@@ -68,7 +79,8 @@ class SegmentWorker(
                     task = task,
                     totalBytes = contentLength,
                     isPaused = isPaused,
-                    onProgress = onProgress
+                    onProgress = onProgress,
+                    onMergeProgress = onMergeProgress
                 )
             }
         } catch (e: CancellationException) {
@@ -113,31 +125,38 @@ class SegmentWorker(
         task: DownloadTask,
         totalBytes: Long,
         isPaused: () -> Boolean,
-        onProgress: (Long, Long) -> Unit
+        onProgress: (Long, Long, List<ChunkProgress>) -> Unit,
+        onMergeProgress: (Int, Int, Long, Long, List<ChunkProgress>) -> Unit
     ): DownloadStatus = coroutineScope {
         val partDir = File(context.cacheDir, "dl_${task.id}").apply { mkdirs() }
         val segmentSize = totalBytes / segmentCount
         val totalDownloaded = AtomicLong(0L)
         val lastEmitMs = AtomicLong(0L)
 
-        val existingBytes = (0 until segmentCount).sumOf { index ->
+        val chunkExpected = LongArray(segmentCount)
+        val chunkDownloaded = AtomicLongArray(segmentCount)
+        val chunkMerged = AtomicIntegerArray(segmentCount)
+
+        var existingBytes = 0L
+        for (index in 0 until segmentCount) {
+            val startByte = index * segmentSize
+            val endByte = if (index == segmentCount - 1) totalBytes - 1 else (startByte + segmentSize - 1)
+            val expectedLength = (endByte - startByte) + 1
+            chunkExpected[index] = expectedLength
             val partFile = File(partDir, "part_$index")
-            if (partFile.exists()) partFile.length() else 0L
+            val existing = if (partFile.exists()) partFile.length().coerceAtMost(expectedLength) else 0L
+            chunkDownloaded.set(index, existing)
+            existingBytes += existing
         }
         totalDownloaded.set(existingBytes)
-        onProgress(existingBytes, totalBytes)
+        onProgress(existingBytes, totalBytes, snapshotChunks(chunkDownloaded, chunkExpected, chunkMerged))
 
         val jobs = (0 until segmentCount).map { index ->
             async {
                 val startByte = index * segmentSize
                 val endByte = if (index == segmentCount - 1) totalBytes - 1 else (startByte + segmentSize - 1)
-                val expectedLength = (endByte - startByte) + 1
                 val partFile = File(partDir, "part_$index")
-                var alreadyDownloaded = if (partFile.exists()) {
-                    partFile.length().coerceAtMost(expectedLength)
-                } else {
-                    0L
-                }
+                var alreadyDownloaded = chunkDownloaded.get(index)
                 var retryCount = 0
 
                 while (startByte + alreadyDownloaded <= endByte && !isPaused()) {
@@ -175,9 +194,12 @@ class SegmentWorker(
                                         }
                                         output.write(buffer, 0, read)
                                         alreadyDownloaded += read.toLong()
+                                        chunkDownloaded.set(index, alreadyDownloaded)
                                         retryCount = 0
                                         val current = totalDownloaded.addAndGet(read.toLong())
-                                        emitThrottledProgress(current, totalBytes, lastEmitMs, onProgress)
+                                        emitThrottledProgress(current, totalBytes, lastEmitMs) { d, t ->
+                                            onProgress(d, t, snapshotChunks(chunkDownloaded, chunkExpected, chunkMerged))
+                                        }
 
                                         if (System.currentTimeMillis() - connStartMs >= reconnectIntervalMs &&
                                             startByte + alreadyDownloaded <= endByte
@@ -208,14 +230,59 @@ class SegmentWorker(
         jobs.awaitAll()
 
         if (isPaused()) {
-            onProgress(totalDownloaded.get(), totalBytes)
+            onProgress(
+                totalDownloaded.get(),
+                totalBytes,
+                snapshotChunks(chunkDownloaded, chunkExpected, chunkMerged)
+            )
             return@coroutineScope DownloadStatus.PAUSED
         }
 
         val partFiles = (0 until segmentCount).map { File(partDir, "part_$it") }
-        writeToPublicDownloads(task.fileName, partFiles)
+        val mergedBytes = AtomicLong(0L)
+        val lastMergeEmitMs = AtomicLong(0L)
+        var mergedCount = 0
+
+        onMergeProgress(
+            0,
+            segmentCount,
+            0L,
+            totalBytes,
+            snapshotChunks(chunkDownloaded, chunkExpected, chunkMerged)
+        )
+
+        writeToPublicDownloads(
+            rawFileName = task.fileName,
+            sourceFiles = partFiles,
+            onBytesCopied = { bytes ->
+                val currentMerged = mergedBytes.addAndGet(bytes)
+                val now = System.currentTimeMillis()
+                val prev = lastMergeEmitMs.get()
+                if (now - prev >= progressThrottleMs && lastMergeEmitMs.compareAndSet(prev, now)) {
+                    onMergeProgress(
+                        mergedCount,
+                        segmentCount,
+                        currentMerged,
+                        totalBytes,
+                        snapshotChunks(chunkDownloaded, chunkExpected, chunkMerged)
+                    )
+                }
+            },
+            onPartMerged = { partIndex ->
+                chunkMerged.set(partIndex, 1)
+                mergedCount++
+                onMergeProgress(
+                    mergedCount,
+                    segmentCount,
+                    mergedBytes.get(),
+                    totalBytes,
+                    snapshotChunks(chunkDownloaded, chunkExpected, chunkMerged)
+                )
+            }
+        )
+
         partDir.deleteRecursively()
-        onProgress(totalBytes, totalBytes)
+        onProgress(totalBytes, totalBytes, snapshotChunks(chunkDownloaded, chunkExpected, chunkMerged))
         DownloadStatus.COMPLETED
     }
 
@@ -223,7 +290,8 @@ class SegmentWorker(
         task: DownloadTask,
         totalBytes: Long,
         isPaused: () -> Boolean,
-        onProgress: (Long, Long) -> Unit
+        onProgress: (Long, Long, List<ChunkProgress>) -> Unit,
+        onMergeProgress: (Int, Int, Long, Long, List<ChunkProgress>) -> Unit
     ): DownloadStatus {
         val tempFile = File(context.cacheDir, "single_${task.id}.part")
         val lastEmitMs = AtomicLong(0L)
@@ -239,7 +307,7 @@ class SegmentWorker(
                 resolvedTotal = body.contentLength()
             }
 
-            onProgress(0L, resolvedTotal)
+            onProgress(0L, resolvedTotal, listOf(ChunkProgress(0, 0L, resolvedTotal, false)))
 
             body.byteStream().use { input ->
                 FileOutputStream(tempFile, false).use { output ->
@@ -247,48 +315,117 @@ class SegmentWorker(
                     var read: Int
                     while (input.read(buffer).also { read = it } != -1) {
                         if (isPaused()) {
-                            onProgress(downloaded, resolvedTotal)
+                            onProgress(
+                                downloaded,
+                                resolvedTotal,
+                                listOf(ChunkProgress(0, downloaded, resolvedTotal, false))
+                            )
                             return DownloadStatus.PAUSED
                         }
                         output.write(buffer, 0, read)
                         downloaded += read
-                        emitThrottledProgress(downloaded, resolvedTotal, lastEmitMs, onProgress)
+                        emitThrottledProgress(downloaded, resolvedTotal, lastEmitMs) { d, t ->
+                            onProgress(d, t, listOf(ChunkProgress(0, d, t, false)))
+                        }
                     }
                 }
             }
         }
 
-        writeToPublicDownloads(task.fileName, listOf(tempFile))
-        tempFile.delete()
         val finalTotal = if (resolvedTotal > 0L) resolvedTotal else downloaded
-        onProgress(downloaded, finalTotal)
+        val mergedBytes = AtomicLong(0L)
+        val lastMergeEmitMs = AtomicLong(0L)
+
+        onMergeProgress(
+            0,
+            1,
+            0L,
+            finalTotal,
+            listOf(ChunkProgress(0, downloaded, finalTotal, false))
+        )
+
+        writeToPublicDownloads(
+            rawFileName = task.fileName,
+            sourceFiles = listOf(tempFile),
+            onBytesCopied = { bytes ->
+                val currentMerged = mergedBytes.addAndGet(bytes)
+                val now = System.currentTimeMillis()
+                val prev = lastMergeEmitMs.get()
+                if (now - prev >= progressThrottleMs && lastMergeEmitMs.compareAndSet(prev, now)) {
+                    onMergeProgress(
+                        0,
+                        1,
+                        currentMerged,
+                        finalTotal,
+                        listOf(ChunkProgress(0, downloaded, finalTotal, false))
+                    )
+                }
+            },
+            onPartMerged = {
+                onMergeProgress(
+                    1,
+                    1,
+                    mergedBytes.get(),
+                    finalTotal,
+                    listOf(ChunkProgress(0, downloaded, finalTotal, true))
+                )
+            }
+        )
+
+        tempFile.delete()
+        onProgress(downloaded, finalTotal, listOf(ChunkProgress(0, downloaded, finalTotal, true)))
         return DownloadStatus.COMPLETED
     }
 
-    private fun emitThrottledProgress(
+    private fun snapshotChunks(
+        downloaded: AtomicLongArray,
+        expected: LongArray,
+        merged: AtomicIntegerArray
+    ): List<ChunkProgress> {
+        return List(expected.size) { index ->
+            ChunkProgress(
+                index = index,
+                downloadedBytes = downloaded.get(index),
+                totalBytes = expected[index],
+                isMerged = merged.get(index) == 1
+            )
+        }
+    }
+
+    private inline fun emitThrottledProgress(
         downloaded: Long,
         total: Long,
         lastEmitMs: AtomicLong,
-        onProgress: (Long, Long) -> Unit
+        emit: (Long, Long) -> Unit
     ) {
         val now = System.currentTimeMillis()
         val prev = lastEmitMs.get()
         if (now - prev >= progressThrottleMs && lastEmitMs.compareAndSet(prev, now)) {
-            onProgress(downloaded, total)
+            emit(downloaded, total)
         }
     }
 
-    private fun writeToPublicDownloads(rawFileName: String, sourceFiles: List<File>) {
+    private fun writeToPublicDownloads(
+        rawFileName: String,
+        sourceFiles: List<File>,
+        onBytesCopied: (Long) -> Unit,
+        onPartMerged: (Int) -> Unit
+    ) {
         val safeName = sanitizeFileName(rawFileName)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            writeViaMediaStore(safeName, sourceFiles)
+            writeViaMediaStore(safeName, sourceFiles, onBytesCopied, onPartMerged)
         } else {
-            writeLegacyDownloads(safeName, sourceFiles)
+            writeLegacyDownloads(safeName, sourceFiles, onBytesCopied, onPartMerged)
         }
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    private fun writeViaMediaStore(fileName: String, sourceFiles: List<File>) {
+    private fun writeViaMediaStore(
+        fileName: String,
+        sourceFiles: List<File>,
+        onBytesCopied: (Long) -> Unit,
+        onPartMerged: (Int) -> Unit
+    ) {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, fileName)
@@ -301,7 +438,7 @@ class SegmentWorker(
 
         try {
             resolver.openOutputStream(uri)?.use { output ->
-                copyFilesToStream(sourceFiles, output)
+                copyFilesToStream(sourceFiles, output, onBytesCopied, onPartMerged)
             } ?: throw IllegalStateException("Failed to open output stream for $uri")
 
             val completedValues = ContentValues().apply {
@@ -315,25 +452,38 @@ class SegmentWorker(
     }
 
     @Suppress("DEPRECATION")
-    private fun writeLegacyDownloads(fileName: String, sourceFiles: List<File>) {
+    private fun writeLegacyDownloads(
+        fileName: String,
+        sourceFiles: List<File>,
+        onBytesCopied: (Long) -> Unit,
+        onPartMerged: (Int) -> Unit
+    ) {
         val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         downloadsDir.mkdirs()
         val finalFile = uniqueFile(downloadsDir, fileName)
         FileOutputStream(finalFile).use { output ->
-            copyFilesToStream(sourceFiles, output)
+            copyFilesToStream(sourceFiles, output, onBytesCopied, onPartMerged)
         }
     }
 
-    private fun copyFilesToStream(sourceFiles: List<File>, output: OutputStream) {
+    private fun copyFilesToStream(
+        sourceFiles: List<File>,
+        output: OutputStream,
+        onBytesCopied: (Long) -> Unit,
+        onPartMerged: (Int) -> Unit
+    ) {
         val buffer = ByteArray(ioBufferSize)
-        for (file in sourceFiles) {
-            if (!file.exists()) continue
-            FileInputStream(file).use { input ->
-                var read: Int
-                while (input.read(buffer).also { read = it } != -1) {
-                    output.write(buffer, 0, read)
+        sourceFiles.forEachIndexed { index, file ->
+            if (file.exists()) {
+                FileInputStream(file).use { input ->
+                    var read: Int
+                    while (input.read(buffer).also { read = it } != -1) {
+                        output.write(buffer, 0, read)
+                        onBytesCopied(read.toLong())
+                    }
                 }
             }
+            onPartMerged(index)
         }
         output.flush()
     }
