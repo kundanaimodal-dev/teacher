@@ -33,9 +33,11 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         "googletagmanager.com",
         "googletagservices.com",
 
-        // Popups, Redirects & Streaming Ads
+        // Popups, Popunders, Redirects & Download-Site Ads
         "popads.net",
         "popcash.net",
+        "popunder.net",
+        "popmyads.com",
         "propellerads.com",
         "propu.sh",
         "adsterra.com",
@@ -43,8 +45,10 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         "effectivegatecpm.com",
         "profitablegatecpm.com",
         "exoclick.com",
+        "exosrv.com",
         "juicyads.com",
         "trafficjunky.com",
+        "trafficstars.com",
         "clickadu.com",
         "hilltopads.net",
         "admaven.com",
@@ -57,8 +61,41 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         "syndication.realsrv.com",
         "monetag.com",
         "alwingulla.com",
+        "adcash.com",
+        "ufpcdn.com",
+        "galaksion.com",
+        "rollerads.com",
+        "evadav.com",
+        "richpush.co",
+        "pushground.com",
+        "inpagepush.com",
+        "pushwelcome.com",
+        "notix.io",
+        "izooto.com",
+        "webpushs.com",
+        "gravitec.net",
+        "adspyglass.com",
+        "bidvertiser.com",
+        "bidgear.com",
+        "adskeeper.co.uk",
+        "plugrush.com",
+        "adxpansion.com",
+        "crakrevenue.com",
+        "rtmark.net",
+        "dolohen.com",
+        "ohthree.com",
+        "zeroredirect1.com",
+        "adreactor.com",
+        "adnium.com",
+        "adsupply.com",
+        "adversal.com",
+        "a-ads.com",
+        "coinzilla.com",
+        "cointraffic.io",
+        "histats.com",
+        "whos.amung.us",
 
-        // Native & Programmatic Ad Networks
+        // Native, Video & Programmatic Ad Networks
         "mgid.com",
         "revcontent.com",
         "taboola.com",
@@ -113,6 +150,17 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         "chartboost.com",
         "adcolony.com",
         "ironsrc.com",
+        "vdo.ai",
+        "anyclip.com",
+        "connatix.com",
+        "primis.tech",
+        "vidazoo.com",
+        "aniview.com",
+        "springserve.com",
+        "lkqd.net",
+        "infolinks.com",
+        "viglink.com",
+        "skimresources.com",
 
         // Social & Third-party Trackers
         "connect.facebook.net",
@@ -139,7 +187,13 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         "mixpanel.com",
         "amplitude.com",
         "segment.io",
-        "segment.com"
+        "segment.com",
+        "bluekai.com",
+        "demdex.net",
+        "krxd.net",
+        "omtrdc.net",
+        "rlcdn.com",
+        "tapad.com"
     )
 
     private val blockedUrlPatterns = listOf(
@@ -149,9 +203,24 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         "/doubleclick/",
         "adsbygoogle",
         "popunder",
+        "pop_under",
+        "/pop.js",
+        "/ads.js",
+        "/adframe",
+        "/adbanner",
+        "/banner_ad",
+        "/show_ads",
+        "ad-delivery",
+        "ad_delivery",
         "prebid.js",
         "/vast.xml",
-        "/adsystem/"
+        "/adsystem/",
+        "/preroll",
+        "/midroll",
+        "adclick",
+        "clicktag",
+        "/trackad",
+        "sw-check-permissions"
     )
 
     fun shouldBlock(url: String): Boolean {
@@ -195,13 +264,27 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
                     iframe[src*="googlesyndication"],
                     iframe[src*="adsterra"],
                     iframe[src*="exoclick"],
+                    iframe[src*="propeller"],
+                    iframe[src*="monetag"],
+                    iframe[src*="adcash"],
+                    iframe[src*="clickadu"],
+                    iframe[src*="popads"],
+                    iframe[src*="popcash"],
                     .adsbygoogle,
                     .ad-banner,
                     .ad-container,
-                    .adsbox {
+                    .ad-wrapper,
+                    .ad-overlay,
+                    .adsbox,
+                    [class*="popunder"],
+                    [id*="popunder"],
+                    div[style*="z-index: 2147483647"],
+                    div[style*="z-index:2147483647"] {
                         display: none !important;
                         visibility: hidden !important;
                         height: 0 !important;
+                        width: 0 !important;
+                        pointer-events: none !important;
                     }
                 `;
                 (document.head || document.documentElement).appendChild(style);
