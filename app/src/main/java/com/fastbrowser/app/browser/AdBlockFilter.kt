@@ -320,14 +320,11 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         "/fbevents.js"
     )
 
-    private val suspiciousAdTlds = setOf(
-        "xyz", "top", "click", "icu", "buzz", "cfd", "sbs",
-        "cyou", "monster", "rest", "fun", "online", "site", "shop"
-    )
-
     fun initAndSyncCache(context: Context) {
         if (!cacheInitialized.compareAndSet(false, true)) return
-        val cacheFile = File(context.applicationContext.filesDir, HOSTS_CACHE_FILE)
+        val filesDir = context.applicationContext.filesDir
+        runCatching { File(filesDir, "adblock_hosts.txt").delete() }
+        val cacheFile = File(filesDir, HOSTS_CACHE_FILE)
 
         if (cacheFile.exists()) {
             loadHostsFromFile(cacheFile)
@@ -345,12 +342,13 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
                         }
                         conn.inputStream.bufferedReader().use { reader ->
                             reader.forEachLine { line ->
-                                val trimmed = line.trim()
-                                if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
-                                    val parts = trimmed.split(Regex("\\s+"))
-                                    val host = parts.lastOrNull()?.lowercase()
-                                    if (!host.isNullOrBlank() && host != "localhost" &&
-                                        host != "0.0.0.0" && !isSafeHost(host)
+                                val cleanLine = line.substringBefore('#').trim()
+                                if (cleanLine.isNotEmpty()) {
+                                    val parts = cleanLine.split(Regex("\\s+"))
+                                    val host = (if (parts.size >= 2) parts[1] else parts[0]).lowercase()
+                                    if (host.contains('.') && !host.startsWith(".") &&
+                                        host != "localhost" && host != "0.0.0.0" &&
+                                        !host.endsWith(".local") && !isSafeHost(host)
                                     ) {
                                         collected.add(host)
                                     }
@@ -372,8 +370,8 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         runCatching {
             file.bufferedReader().use { reader ->
                 reader.forEachLine { line ->
-                    val host = line.trim().lowercase()
-                    if (host.isNotEmpty() && !isSafeHost(host)) {
+                    val host = line.substringBefore('#').trim().lowercase()
+                    if (host.contains('.') && !host.startsWith(".") && !isSafeHost(host)) {
                         remoteHosts.add(host)
                     }
                 }
@@ -453,14 +451,13 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         }
 
         val query = targetUri.query.orEmpty()
-        val tld = targetHost.substringAfterLast('.', "")
         val hasTrackerQuery = query.contains("zoneid=") || query.contains("clickid=") ||
             query.contains("subid=") || query.contains("pop=") ||
             query.contains("aff_id=") || query.contains("bannerid=")
         val hasAdRedirectPath = cleanPath.contains("/afu.php") || cleanPath.contains("/popunder") ||
             cleanPath.contains("/pop.php")
 
-        if (hasTrackerQuery || hasAdRedirectPath || (tld in suspiciousAdTlds && query.length > 40)) {
+        if (hasTrackerQuery || hasAdRedirectPath) {
             _blockedCount.update { it + 1 }
             return true
         }
@@ -615,7 +612,7 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
     }
 
     companion object {
-        private const val HOSTS_CACHE_FILE = "adblock_hosts.txt"
+        private const val HOSTS_CACHE_FILE = "adblock_hosts_v2.txt"
         private val REMOTE_HOSTS_URLS = listOf(
             "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
             "https://adaway.org/hosts.txt"

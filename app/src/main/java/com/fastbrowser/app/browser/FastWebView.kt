@@ -8,6 +8,7 @@ import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -83,6 +84,8 @@ fun FastWebView(
                 settings.apply {
                     this.javaScriptEnabled = javaScriptEnabled
                     domStorageEnabled = true
+                    databaseEnabled = true
+                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     loadWithOverviewMode = true
                     useWideViewPort = true
                     builtInZoomControls = true
@@ -233,7 +236,11 @@ fun FastWebView(
                             }
                         }
 
-                        tempWebView.settings.javaScriptEnabled = pageState.lastJsEnabled
+                        tempWebView.settings.apply {
+                            javaScriptEnabled = pageState.lastJsEnabled
+                            domStorageEnabled = true
+                            userAgentString = pageState.activeUserAgent
+                        }
                         tempWebView.webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(
                                 w: WebView?,

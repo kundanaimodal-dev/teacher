@@ -176,7 +176,11 @@ fun BrowserScreen(
                         }
                     },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                    keyboardActions = KeyboardActions(onGo = { navigateToInput() })
+                    keyboardActions = KeyboardActions(
+                        onGo = { navigateToInput() },
+                        onSearch = { navigateToInput() },
+                        onDone = { navigateToInput() }
+                    )
                 )
                 IconButton(onClick = { showTabsSheet = true }) {
                     Surface(
