@@ -21,6 +21,8 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
       - name: Setup Fixed Debug Keystore
         env:
@@ -41,13 +43,33 @@ jobs:
 
       - name: Build Debug APK
         run: |
-          chmod +x ./gradlew
-          ANDROID_USER_HOME="$HOME/.android" ./gradlew assembleDebug
-          mkdir -p release-apks
-          find app/build/outputs/apk -name "*.apk" -exec cp {} release-apks/ \;
-          ls -la release-apks/
+          set -e
+          SETTINGS_FILE=$(find . -maxdepth 3 \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "Error: settings.gradle ya settings.gradle.kts repo mein nahi mili!"
+            ls -la
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          echo "Project folder mila: $PROJECT_DIR"
+          cd "$PROJECT_DIR"
+
+          if [ -f "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "Project ka ./gradlew mila, wahi use kar rahe hain..."
+            sed -i 's/\r$//' ./gradlew
+            chmod +x ./gradlew
+            ANDROID_USER_HOME="$HOME/.android" ./gradlew assembleDebug
+          else
+            echo "gradlew missing hai, installed Gradle 8.9 se build kar rahe hain..."
+            ANDROID_USER_HOME="$HOME/.android" gradle assembleDebug
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/release-apks"
+          find . -path "*/build/outputs/apk/*" -name "*.apk" -exec cp {} "$GITHUB_WORKSPACE/release-apks/" \;
+          ls -la "$GITHUB_WORKSPACE/release-apks/"
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-          "$APKSIGNER" verify --print-certs release-apks/*.apk | grep "SHA-256" || true
+          "$APKSIGNER" verify --print-certs "$GITHUB_WORKSPACE/release-apks/"*.apk | grep "SHA-256" || true
 
       - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2
