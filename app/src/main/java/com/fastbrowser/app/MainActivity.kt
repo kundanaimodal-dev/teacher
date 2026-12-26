@@ -25,6 +25,7 @@ import com.fastbrowser.app.browser.AdBlockFilter
 import com.fastbrowser.app.ui.BrowserScreen
 import com.fastbrowser.app.ui.DownloadsScreen
 import com.fastbrowser.app.ui.FastBrowserTheme
+import com.fastbrowser.app.ui.HistoryStore
 import com.fastbrowser.app.ui.SettingsScreen
 import com.fastbrowser.app.ui.SettingsStore
 
@@ -111,6 +112,7 @@ class MainActivity : ComponentActivity() {
                                         flush()
                                     }
                                     WebStorage.getInstance().deleteAllData()
+                                    HistoryStore.clear(this@MainActivity)
                                 },
                                 onBack = { activeScreen = ActiveScreen.BROWSER }
                             )

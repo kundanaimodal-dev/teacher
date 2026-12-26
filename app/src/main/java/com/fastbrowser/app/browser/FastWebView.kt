@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.os.Message
 import android.view.ViewGroup
 import android.webkit.CookieManager
-import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -44,15 +43,9 @@ fun FastWebView(
     requestSniffer: RequestSniffer = remember { RequestSniffer() },
     adBlockFilter: AdBlockFilter = remember { AdBlockFilter() },
     onUrlChange: (String) -> Unit = {},
+    onPageVisited: (url: String, title: String) -> Unit = { _, _ -> },
     onProgressChange: (Int) -> Unit = {},
-    onWebViewCreated: (WebView) -> Unit = {},
-    onDownloadRequest: (
-        url: String,
-        fileName: String,
-        cookie: String,
-        userAgent: String,
-        referer: String
-    ) -> Unit = { _, _, _, _, _ -> }
+    onWebViewCreated: (WebView) -> Unit = {}
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var canGoBack by remember { mutableStateOf(false) }
@@ -74,6 +67,7 @@ fun FastWebView(
     AndroidView(
         modifier = modifier,
         factory = { context ->
+            adBlockFilter.initAndSyncCache(context)
             WebView(context).apply {
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -94,7 +88,7 @@ fun FastWebView(
                     displayZoomControls = false
                     userAgentString = resolvedUa
                     javaScriptCanOpenWindowsAutomatically = !popupBlockEnabled
-                    setSupportMultipleWindows(popupBlockEnabled)
+                    setSupportMultipleWindows(true)
                 }
 
                 val webViewInstance = this
@@ -105,30 +99,13 @@ fun FastWebView(
 
                 setDownloadListener { downloadUrl, userAgent, contentDisposition, mimetype, _ ->
                     if (!downloadUrl.isNullOrBlank()) {
-                        val resolvedUserAgent = userAgent?.ifBlank { pageState.activeUserAgent }
-                            ?: pageState.activeUserAgent
-                        val referer = pageState.currentPageUrl
-                        val cookie = CookieManager.getInstance().getCookie(downloadUrl).orEmpty()
-                        val guessedName = URLUtil.guessFileName(
-                            downloadUrl,
-                            contentDisposition,
-                            mimetype
-                        ).ifBlank { "download.bin" }
-
                         requestSniffer.onDownloadDetected(
                             url = downloadUrl,
-                            userAgent = resolvedUserAgent,
+                            userAgent = userAgent?.ifBlank { pageState.activeUserAgent }
+                                ?: pageState.activeUserAgent,
                             contentDisposition = contentDisposition,
                             mimetype = mimetype,
-                            referer = referer
-                        )
-
-                        onDownloadRequest(
-                            downloadUrl,
-                            guessedName,
-                            cookie,
-                            resolvedUserAgent,
-                            referer
+                            referer = pageState.currentPageUrl
                         )
                     }
                 }
@@ -138,11 +115,17 @@ fun FastWebView(
                         view: WebView?,
                         request: WebResourceRequest?
                     ): Boolean {
-                        val reqUrl = request?.url?.toString().orEmpty()
+                        val req = request ?: return false
+                        val reqUrl = req.url?.toString().orEmpty()
                         if (!reqUrl.startsWith("http://") && !reqUrl.startsWith("https://")) {
                             return true
                         }
                         if (adBlockFilter.shouldBlock(reqUrl)) {
+                            return true
+                        }
+                        if (pageState.blockPopups && !req.hasGesture() &&
+                            adBlockFilter.isBlockedOrSuspiciousRedirect(reqUrl, pageState.currentPageUrl)
+                        ) {
                             return true
                         }
                         return false
@@ -173,11 +156,23 @@ fun FastWebView(
                             onUrlChange(it)
                         }
                         canGoBack = view?.canGoBack() == true
+                        if (adBlockFilter.enabled && pageState.lastJsEnabled) {
+                            val earlyScript = adBlockFilter.antiAdEarlyScript(pageState.blockPopups)
+                            if (earlyScript.isNotEmpty()) {
+                                view?.evaluateJavascript(earlyScript, null)
+                            }
+                        }
                     }
 
                     override fun onPageFinished(view: WebView?, finishedUrl: String?) {
                         super.onPageFinished(view, finishedUrl)
                         canGoBack = view?.canGoBack() == true
+                        if (!finishedUrl.isNullOrBlank() &&
+                            (finishedUrl.startsWith("http://") || finishedUrl.startsWith("https://"))
+                        ) {
+                            val pageTitle = view?.title?.takeIf { it.isNotBlank() } ?: finishedUrl
+                            onPageVisited(finishedUrl, pageTitle)
+                        }
                         if (adBlockFilter.enabled && pageState.lastJsEnabled) {
                             view?.evaluateJavascript(adBlockFilter.cosmeticBlockScript(), null)
                         }
@@ -196,43 +191,78 @@ fun FastWebView(
                         isUserGesture: Boolean,
                         resultMsg: Message?
                     ): Boolean {
-                        if (!isUserGesture) return false
+                        if (pageState.blockPopups && !isUserGesture) {
+                            return false
+                        }
                         val mainWebView = view ?: return false
                         val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
 
                         val tempWebView = WebView(mainWebView.context)
-                        tempWebView.webViewClient = object : WebViewClient() {
-                            private var handled = false
+                        var handled = false
 
-                            private fun handleTargetUrl(targetUrl: String?) {
-                                if (handled) return
-                                handled = true
-                                if (!targetUrl.isNullOrBlank() &&
-                                    (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) &&
-                                    !adBlockFilter.shouldBlock(targetUrl)
-                                ) {
-                                    mainWebView.loadUrl(targetUrl)
+                        fun cleanupTemp() {
+                            mainWebView.post {
+                                runCatching {
+                                    tempWebView.stopLoading()
+                                    tempWebView.destroy()
                                 }
-                                tempWebView.stopLoading()
-                                tempWebView.destroy()
                             }
+                        }
 
+                        fun handleTargetUrl(rawUrl: String?) {
+                            if (handled) return
+                            val targetUrl = rawUrl?.trim().orEmpty()
+                            if (targetUrl.isBlank() || targetUrl == "about:blank") return
+                            handled = true
+                            cleanupTemp()
+
+                            if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+                                return
+                            }
+                            if (pageState.blockPopups &&
+                                adBlockFilter.isBlockedOrSuspiciousRedirect(targetUrl, pageState.currentPageUrl)
+                            ) {
+                                return
+                            }
+                            mainWebView.post {
+                                mainWebView.loadUrl(targetUrl)
+                            }
+                        }
+
+                        tempWebView.settings.javaScriptEnabled = pageState.lastJsEnabled
+                        tempWebView.webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(
-                                tempView: WebView?,
+                                w: WebView?,
                                 request: WebResourceRequest?
                             ): Boolean {
                                 handleTargetUrl(request?.url?.toString())
                                 return true
                             }
 
-                            override fun onPageStarted(
-                                tempView: WebView?,
-                                targetUrl: String?,
-                                favicon: Bitmap?
-                            ) {
-                                handleTargetUrl(targetUrl)
+                            override fun onPageStarted(w: WebView?, url: String?, favicon: Bitmap?) {
+                                handleTargetUrl(url)
                             }
                         }
+                        tempWebView.setDownloadListener { downloadUrl, userAgent, contentDisposition, mimetype, _ ->
+                            if (!downloadUrl.isNullOrBlank()) {
+                                requestSniffer.onDownloadDetected(
+                                    url = downloadUrl,
+                                    userAgent = userAgent?.ifBlank { pageState.activeUserAgent }
+                                        ?: pageState.activeUserAgent,
+                                    contentDisposition = contentDisposition,
+                                    mimetype = mimetype,
+                                    referer = pageState.currentPageUrl
+                                )
+                            }
+                            handleTargetUrl(downloadUrl)
+                        }
+
+                        mainWebView.postDelayed({
+                            if (!handled) {
+                                handled = true
+                                cleanupTemp()
+                            }
+                        }, 5000L)
 
                         transport.webView = tempWebView
                         resultMsg.sendToTarget()
@@ -249,7 +279,7 @@ fun FastWebView(
         update = { webView ->
             pageState.blockPopups = popupBlockEnabled
             webView.settings.javaScriptCanOpenWindowsAutomatically = !popupBlockEnabled
-            webView.settings.setSupportMultipleWindows(popupBlockEnabled)
+            webView.settings.setSupportMultipleWindows(true)
 
             var needsReload = false
 

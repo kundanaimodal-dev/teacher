@@ -27,11 +27,15 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
@@ -44,7 +48,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -66,12 +72,10 @@ import com.fastbrowser.app.browser.FastWebView
 import com.fastbrowser.app.browser.RequestSniffer
 import com.fastbrowser.app.downloader.DownloadService
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
-
-private data class BrowserTab(
-    val id: String = UUID.randomUUID().toString(),
-    val url: String = "https://www.google.com"
-)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -84,8 +88,11 @@ fun BrowserScreen(
     onOpenSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val tabs = remember { mutableStateListOf(BrowserTab()) }
-    var activeTabIndex by remember { mutableIntStateOf(0) }
+    val initialTabState = remember { TabStore.load(context) }
+    val tabs = remember { mutableStateListOf<BrowserTab>().apply { addAll(initialTabState.first) } }
+    var activeTabIndex by remember {
+        mutableIntStateOf(initialTabState.second.coerceIn(0, (tabs.size - 1).coerceAtLeast(0)))
+    }
     val activeTab = tabs.getOrElse(activeTabIndex) { tabs.first() }
 
     var inputText by remember(activeTab.id) { mutableStateOf(activeTab.url) }
@@ -93,30 +100,27 @@ fun BrowserScreen(
     var webView by remember { mutableStateOf<WebView?>(null) }
     var showSheet by remember { mutableStateOf(false) }
     var showTabsSheet by remember { mutableStateOf(false) }
+    var showHistorySheet by remember { mutableStateOf(false) }
+    var showMenu by remember { mutableStateOf(false) }
+    var historyItems by remember { mutableStateOf(HistoryStore.load(context)) }
 
     val requestSniffer = remember { RequestSniffer() }
     val detectedItems by requestSniffer.detectedItems.collectAsState()
     val focusManager = LocalFocusManager.current
 
-    fun startDownload(
-        url: String,
-        fileName: String,
-        cookie: String,
-        userAgent: String,
-        referer: String
-    ) {
-        val intent = Intent(context, DownloadService::class.java).apply {
-            action = DownloadService.ACTION_START
-            putExtra(DownloadService.EXTRA_TASK_ID, UUID.randomUUID().toString())
-            putExtra(DownloadService.EXTRA_URL, url)
-            putExtra(DownloadService.EXTRA_FILE_NAME, fileName)
-            putExtra(DownloadService.EXTRA_COOKIE, cookie)
-            putExtra(DownloadService.EXTRA_USER_AGENT, userAgent)
-            putExtra(DownloadService.EXTRA_REFERER, referer)
+    LaunchedEffect(tabs.toList(), activeTabIndex) {
+        TabStore.save(context, tabs.toList(), activeTabIndex)
+    }
+
+    fun navigateToUrl(targetUrl: String) {
+        if (targetUrl == activeTab.url) {
+            webView?.loadUrl(targetUrl)
+        } else {
+            tabs[activeTabIndex] = activeTab.copy(url = targetUrl)
+            TabStore.save(context, tabs.toList(), activeTabIndex)
         }
-        ContextCompat.startForegroundService(context, intent)
-        Toast.makeText(context, "Download started: $fileName", Toast.LENGTH_SHORT).show()
-        onOpenDownloads()
+        inputText = targetUrl
+        focusManager.clearFocus()
     }
 
     fun navigateToInput() {
@@ -129,13 +133,7 @@ fun BrowserScreen(
             val query = URLEncoder.encode(raw, "UTF-8")
             browserSettings.searchEngine.searchUrlPrefix + query
         }
-
-        if (resolvedUrl == activeTab.url) {
-            webView?.loadUrl(resolvedUrl)
-        } else {
-            tabs[activeTabIndex] = activeTab.copy(url = resolvedUrl)
-        }
-        focusManager.clearFocus()
+        navigateToUrl(resolvedUrl)
     }
 
     Scaffold(
@@ -195,8 +193,42 @@ fun BrowserScreen(
                 IconButton(onClick = onOpenDownloads) {
                     Icon(imageVector = Icons.Default.Folder, contentDescription = "Downloads")
                 }
-                IconButton(onClick = onOpenSettings) {
-                    Icon(imageVector = Icons.Default.Settings, contentDescription = "Settings")
+                Box {
+                    IconButton(onClick = { showMenu = true }) {
+                        Icon(imageVector = Icons.Default.MoreVert, contentDescription = "Menu")
+                    }
+                    DropdownMenu(
+                        expanded = showMenu,
+                        onDismissRequest = { showMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("New Tab") },
+                            leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
+                            onClick = {
+                                showMenu = false
+                                tabs.add(BrowserTab())
+                                activeTabIndex = tabs.lastIndex
+                                TabStore.save(context, tabs.toList(), activeTabIndex)
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("History") },
+                            leadingIcon = { Icon(Icons.Default.History, contentDescription = null) },
+                            onClick = {
+                                showMenu = false
+                                historyItems = HistoryStore.load(context)
+                                showHistorySheet = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Settings") },
+                            leadingIcon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                            onClick = {
+                                showMenu = false
+                                onOpenSettings()
+                            }
+                        )
+                    }
                 }
             }
 
@@ -208,6 +240,7 @@ fun BrowserScreen(
             }
 
             key(activeTab.id) {
+                val tabId = activeTab.id
                 FastWebView(
                     url = activeTab.url,
                     modifier = Modifier
@@ -220,22 +253,28 @@ fun BrowserScreen(
                     requestSniffer = requestSniffer,
                     adBlockFilter = adBlockFilter,
                     onUrlChange = { newUrl ->
-                        tabs[activeTabIndex] = tabs[activeTabIndex].copy(url = newUrl)
-                        inputText = newUrl
+                        val idx = tabs.indexOfFirst { it.id == tabId }
+                        if (idx != -1) {
+                            tabs[idx] = tabs[idx].copy(url = newUrl)
+                            if (idx == activeTabIndex) {
+                                inputText = newUrl
+                            }
+                        }
+                    },
+                    onPageVisited = { visitedUrl, pageTitle ->
+                        val idx = tabs.indexOfFirst { it.id == tabId }
+                        if (idx != -1) {
+                            tabs[idx] = tabs[idx].copy(
+                                url = visitedUrl,
+                                title = pageTitle
+                            )
+                        }
+                        historyItems = HistoryStore.recordVisit(context, pageTitle, visitedUrl)
                     },
                     onProgressChange = { progress = it },
                     onWebViewCreated = {
                         webView = it
                         onWebViewCreated(it)
-                    },
-                    onDownloadRequest = { downloadUrl, fileName, cookie, userAgent, referer ->
-                        startDownload(
-                            url = downloadUrl,
-                            fileName = fileName,
-                            cookie = cookie,
-                            userAgent = userAgent,
-                            referer = referer
-                        )
                     }
                 )
             }
@@ -291,14 +330,19 @@ fun BrowserScreen(
                                     )
                                 }
                                 Button(onClick = {
+                                    val intent = Intent(context, DownloadService::class.java).apply {
+                                        action = DownloadService.ACTION_START
+                                        putExtra(DownloadService.EXTRA_TASK_ID, UUID.randomUUID().toString())
+                                        putExtra(DownloadService.EXTRA_URL, item.url)
+                                        putExtra(DownloadService.EXTRA_FILE_NAME, item.fileName ?: "download.bin")
+                                        putExtra(DownloadService.EXTRA_COOKIE, item.cookie)
+                                        putExtra(DownloadService.EXTRA_USER_AGENT, item.userAgent)
+                                        putExtra(DownloadService.EXTRA_REFERER, item.referer)
+                                    }
+                                    ContextCompat.startForegroundService(context, intent)
+                                    Toast.makeText(context, "Download started", Toast.LENGTH_SHORT).show()
                                     showSheet = false
-                                    startDownload(
-                                        url = item.url,
-                                        fileName = item.fileName ?: "download.bin",
-                                        cookie = item.cookie,
-                                        userAgent = item.userAgent,
-                                        referer = item.referer
-                                    )
+                                    onOpenDownloads()
                                 }) {
                                     Text("Download")
                                 }
@@ -330,6 +374,7 @@ fun BrowserScreen(
                     Button(onClick = {
                         tabs.add(BrowserTab())
                         activeTabIndex = tabs.lastIndex
+                        TabStore.save(context, tabs.toList(), activeTabIndex)
                         showTabsSheet = false
                     }) {
                         Icon(imageVector = Icons.Default.Add, contentDescription = null)
@@ -347,30 +392,40 @@ fun BrowserScreen(
                                 .fillMaxWidth()
                                 .clickable {
                                     activeTabIndex = index
+                                    TabStore.save(context, tabs.toList(), activeTabIndex)
                                     showTabsSheet = false
                                 }
                                 .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(
-                                text = tab.url,
-                                style = if (index == activeTabIndex) {
-                                    MaterialTheme.typography.titleSmall
-                                } else {
-                                    MaterialTheme.typography.bodyMedium
-                                },
-                                color = if (index == activeTabIndex) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            Column(
                                 modifier = Modifier
                                     .weight(1f)
                                     .padding(end = 8.dp)
-                            )
+                            ) {
+                                Text(
+                                    text = tab.title.ifBlank { tab.url },
+                                    style = if (index == activeTabIndex) {
+                                        MaterialTheme.typography.titleSmall
+                                    } else {
+                                        MaterialTheme.typography.bodyMedium
+                                    },
+                                    color = if (index == activeTabIndex) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = tab.url,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             if (tabs.size > 1) {
                                 IconButton(onClick = {
                                     tabs.removeAt(index)
@@ -379,12 +434,97 @@ fun BrowserScreen(
                                     } else if (index < activeTabIndex) {
                                         activeTabIndex -= 1
                                     }
+                                    TabStore.save(context, tabs.toList(), activeTabIndex)
                                 }) {
                                     Icon(imageVector = Icons.Default.Close, contentDescription = "Close Tab")
                                 }
                             }
                         }
                         HorizontalDivider()
+                    }
+                }
+            }
+        }
+    }
+
+    if (showHistorySheet) {
+        val dateFormatter = remember { SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()) }
+        ModalBottomSheet(onDismissRequest = { showHistorySheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "History (${historyItems.size})",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    if (historyItems.isNotEmpty()) {
+                        TextButton(onClick = {
+                            HistoryStore.clear(context)
+                            historyItems = emptyList()
+                        }) {
+                            Text("Clear")
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+
+                if (historyItems.isEmpty()) {
+                    Text(
+                        text = "No browsing history yet.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(bottom = 24.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(bottom = 24.dp)
+                    ) {
+                        items(historyItems, key = { "${it.url}_${it.timestamp}" }) { item ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        navigateToUrl(item.url)
+                                        showHistorySheet = false
+                                    }
+                                    .padding(vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = item.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = item.url,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 8.dp)
+                                    )
+                                    if (item.timestamp > 0L) {
+                                        Text(
+                                            text = dateFormatter.format(Date(item.timestamp)),
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider()
+                        }
                     }
                 }
             }

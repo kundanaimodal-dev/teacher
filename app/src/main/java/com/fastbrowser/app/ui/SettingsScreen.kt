@@ -23,7 +23,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -36,6 +35,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
 
 enum class SearchEngine(val label: String, val searchUrlPrefix: String) {
     GOOGLE("Google", "https://www.google.com/search?q="),
@@ -48,37 +50,39 @@ data class BrowserSettings(
     val popupBlockEnabled: Boolean = true,
     val javaScriptEnabled: Boolean = true,
     val desktopMode: Boolean = false,
-    val searchEngine: SearchEngine = SearchEngine.GOOGLE,
-    val useCloudRelay: Boolean = true,
-    val cloudRelayUrl: String = SettingsStore.DEFAULT_CLOUD_RELAY_URL
+    val searchEngine: SearchEngine = SearchEngine.GOOGLE
+)
+
+data class BrowserTab(
+    val id: String = UUID.randomUUID().toString(),
+    val url: String = "https://www.google.com",
+    val title: String = "New Tab"
+)
+
+data class HistoryItem(
+    val title: String,
+    val url: String,
+    val timestamp: Long
 )
 
 object SettingsStore {
-    const val DEFAULT_CLOUD_RELAY_URL = "https://small-fog-40bc.kundanaimodal.workers.dev"
-
     private const val PREFS_NAME = "fastbrowser_prefs"
     private const val KEY_AD_BLOCK = "ad_block"
     private const val KEY_POPUP_BLOCK = "popup_block"
     private const val KEY_JAVASCRIPT = "javascript"
     private const val KEY_DESKTOP_MODE = "desktop_mode"
     private const val KEY_SEARCH_ENGINE = "search_engine"
-    private const val KEY_USE_CLOUD_RELAY = "use_cloud_relay"
-    private const val KEY_CLOUD_RELAY_URL = "cloud_relay_url"
 
     fun load(context: Context): BrowserSettings {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val engineName = prefs.getString(KEY_SEARCH_ENGINE, SearchEngine.GOOGLE.name)
         val engine = SearchEngine.entries.firstOrNull { it.name == engineName } ?: SearchEngine.GOOGLE
-        val savedRelayUrl = prefs.getString(KEY_CLOUD_RELAY_URL, DEFAULT_CLOUD_RELAY_URL)
-            ?: DEFAULT_CLOUD_RELAY_URL
         return BrowserSettings(
             adBlockEnabled = prefs.getBoolean(KEY_AD_BLOCK, true),
             popupBlockEnabled = prefs.getBoolean(KEY_POPUP_BLOCK, true),
             javaScriptEnabled = prefs.getBoolean(KEY_JAVASCRIPT, true),
             desktopMode = prefs.getBoolean(KEY_DESKTOP_MODE, false),
-            searchEngine = engine,
-            useCloudRelay = prefs.getBoolean(KEY_USE_CLOUD_RELAY, true),
-            cloudRelayUrl = savedRelayUrl
+            searchEngine = engine
         )
     }
 
@@ -90,9 +94,125 @@ object SettingsStore {
             .putBoolean(KEY_JAVASCRIPT, settings.javaScriptEnabled)
             .putBoolean(KEY_DESKTOP_MODE, settings.desktopMode)
             .putString(KEY_SEARCH_ENGINE, settings.searchEngine.name)
-            .putBoolean(KEY_USE_CLOUD_RELAY, settings.useCloudRelay)
-            .putString(KEY_CLOUD_RELAY_URL, settings.cloudRelayUrl)
             .apply()
+    }
+}
+
+object TabStore {
+    private const val PREFS_NAME = "fastbrowser_tabs"
+    private const val KEY_TABS_JSON = "tabs_state"
+
+    fun load(context: Context): Pair<List<BrowserTab>, Int> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_TABS_JSON, null)
+            ?: return listOf(BrowserTab()) to 0
+
+        return runCatching {
+            val root = JSONObject(raw)
+            val arr = root.optJSONArray("tabs") ?: JSONArray()
+            val loaded = mutableListOf<BrowserTab>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").ifBlank { UUID.randomUUID().toString() }
+                val url = obj.optString("url").ifBlank { "https://www.google.com" }
+                val title = obj.optString("title").ifBlank { url }
+                loaded.add(BrowserTab(id = id, url = url, title = title))
+            }
+            if (loaded.isEmpty()) {
+                listOf(BrowserTab()) to 0
+            } else {
+                val activeIdx = root.optInt("activeIndex", 0).coerceIn(0, loaded.lastIndex)
+                loaded to activeIdx
+            }
+        }.getOrDefault(listOf(BrowserTab()) to 0)
+    }
+
+    fun save(context: Context, tabs: List<BrowserTab>, activeIndex: Int) {
+        if (tabs.isEmpty()) return
+        runCatching {
+            val arr = JSONArray()
+            tabs.forEach { tab ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", tab.id)
+                        put("url", tab.url)
+                        put("title", tab.title)
+                    }
+                )
+            }
+            val root = JSONObject().apply {
+                put("activeIndex", activeIndex.coerceIn(0, tabs.lastIndex))
+                put("tabs", arr)
+            }
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_TABS_JSON, root.toString())
+                .apply()
+        }
+    }
+}
+
+object HistoryStore {
+    private const val PREFS_NAME = "fastbrowser_history"
+    private const val KEY_HISTORY_JSON = "history_items"
+    private const val MAX_ITEMS = 200
+
+    fun load(context: Context): List<HistoryItem> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_HISTORY_JSON, null)
+            ?: return emptyList()
+
+        return runCatching {
+            val arr = JSONArray(raw)
+            val result = mutableListOf<HistoryItem>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val url = obj.optString("url")
+                if (url.isBlank()) continue
+                val title = obj.optString("title").ifBlank { url }
+                val ts = obj.optLong("timestamp", 0L)
+                result.add(HistoryItem(title = title, url = url, timestamp = ts))
+            }
+            result
+        }.getOrDefault(emptyList())
+    }
+
+    fun recordVisit(context: Context, title: String, url: String): List<HistoryItem> {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            return load(context)
+        }
+        val cleanTitle = title.trim().ifBlank { url }
+        val updated = (listOf(HistoryItem(cleanTitle, url, System.currentTimeMillis())) +
+            load(context).filterNot { it.url == url })
+            .take(MAX_ITEMS)
+        saveAll(context, updated)
+        return updated
+    }
+
+    fun clear(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_HISTORY_JSON)
+            .apply()
+    }
+
+    private fun saveAll(context: Context, items: List<HistoryItem>) {
+        runCatching {
+            val arr = JSONArray()
+            items.forEach { item ->
+                arr.put(
+                    JSONObject().apply {
+                        put("title", item.title)
+                        put("url", item.url)
+                        put("timestamp", item.timestamp)
+                    }
+                )
+            }
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_HISTORY_JSON, arr.toString())
+                .apply()
+        }
     }
 }
 
@@ -188,26 +308,6 @@ fun SettingsScreen(
                     )
                 }
             }
-
-            HorizontalDivider()
-            Text("Cloud Relay (Speed Boost)", style = MaterialTheme.typography.titleMedium)
-
-            SettingSwitchRow(
-                title = "Use Cloud Relay",
-                subtitle = "Route downloads via Cloudflare Worker to bypass IP throttling",
-                checked = settings.useCloudRelay,
-                onCheckedChange = { onSettingsChange(settings.copy(useCloudRelay = it)) }
-            )
-
-            OutlinedTextField(
-                value = settings.cloudRelayUrl,
-                onValueChange = { onSettingsChange(settings.copy(cloudRelayUrl = it)) },
-                label = { Text("Cloudflare Worker URL") },
-                placeholder = { Text(SettingsStore.DEFAULT_CLOUD_RELAY_URL) },
-                singleLine = true,
-                enabled = settings.useCloudRelay,
-                modifier = Modifier.fillMaxWidth()
-            )
 
             HorizontalDivider()
             Text("Storage", style = MaterialTheme.typography.titleMedium)
