@@ -11,21 +11,29 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.net.InetAddress
+import java.net.Socket
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicIntegerArray
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicLongArray
+import javax.net.SocketFactory
 
 class SegmentWorker(
     private val context: Context,
@@ -33,9 +41,11 @@ class SegmentWorker(
 ) {
     private val segmentCount = 16
     private val minSegmentedBytes = 64 * 1024L
-    private val progressThrottleMs = 200L
+    private val progressThrottleMs = 500L
     private val ioBufferSize = 64 * 1024
-    private val reconnectIntervalMs = 15_000L
+    private val diskBufferSize = 256 * 1024
+    private val baseReconnectIntervalMs = 13_000L
+    private val reconnectStaggerStepMs = 250L
     private val maxSegmentRetries = 3
 
     private class RangeNotSupportedException : Exception()
@@ -131,7 +141,6 @@ class SegmentWorker(
         val partDir = File(context.cacheDir, "dl_${task.id}").apply { mkdirs() }
         val segmentSize = totalBytes / segmentCount
         val totalDownloaded = AtomicLong(0L)
-        val lastEmitMs = AtomicLong(0L)
 
         val chunkExpected = LongArray(segmentCount)
         val chunkDownloaded = AtomicLongArray(segmentCount)
@@ -151,6 +160,18 @@ class SegmentWorker(
         totalDownloaded.set(existingBytes)
         onProgress(existingBytes, totalBytes, snapshotChunks(chunkDownloaded, chunkExpected, chunkMerged))
 
+        // Single 500ms UI progress ticker: keeps all 16 worker loops lock-free and allocation-free
+        val progressTicker = launch {
+            while (isActive && !isPaused()) {
+                delay(progressThrottleMs)
+                onProgress(
+                    totalDownloaded.get(),
+                    totalBytes,
+                    snapshotChunks(chunkDownloaded, chunkExpected, chunkMerged)
+                )
+            }
+        }
+
         val jobs = (0 until segmentCount).map { index ->
             async {
                 val startByte = index * segmentSize
@@ -158,6 +179,8 @@ class SegmentWorker(
                 val partFile = File(partDir, "part_$index")
                 var alreadyDownloaded = chunkDownloaded.get(index)
                 var retryCount = 0
+                // Stagger reconnect window per chunk (13.0s to 16.75s) to prevent simultaneous TLS choke
+                val chunkReconnectMs = baseReconnectIntervalMs + (index * reconnectStaggerStepMs)
 
                 while (startByte + alreadyDownloaded <= endByte && !isPaused()) {
                     val resumeStart = startByte + alreadyDownloaded
@@ -183,7 +206,10 @@ class SegmentWorker(
                             val appendMode = alreadyDownloaded > 0L
 
                             body.byteStream().use { input ->
-                                FileOutputStream(partFile, appendMode).use { output ->
+                                BufferedOutputStream(
+                                    FileOutputStream(partFile, appendMode),
+                                    diskBufferSize
+                                ).use { output ->
                                     val buffer = ByteArray(ioBufferSize)
                                     var read: Int
                                     while (input.read(buffer).also { read = it } != -1) {
@@ -195,13 +221,10 @@ class SegmentWorker(
                                         output.write(buffer, 0, read)
                                         alreadyDownloaded += read.toLong()
                                         chunkDownloaded.set(index, alreadyDownloaded)
+                                        totalDownloaded.addAndGet(read.toLong())
                                         retryCount = 0
-                                        val current = totalDownloaded.addAndGet(read.toLong())
-                                        emitThrottledProgress(current, totalBytes, lastEmitMs) { d, t ->
-                                            onProgress(d, t, snapshotChunks(chunkDownloaded, chunkExpected, chunkMerged))
-                                        }
 
-                                        if (System.currentTimeMillis() - connStartMs >= reconnectIntervalMs &&
+                                        if (System.currentTimeMillis() - connStartMs >= chunkReconnectMs &&
                                             startByte + alreadyDownloaded <= endByte
                                         ) {
                                             shouldReconnect = true
@@ -210,6 +233,7 @@ class SegmentWorker(
                                             break
                                         }
                                     }
+                                    output.flush()
                                 }
                             }
                         }
@@ -227,7 +251,11 @@ class SegmentWorker(
             }
         }
 
-        jobs.awaitAll()
+        try {
+            jobs.awaitAll()
+        } finally {
+            progressTicker.cancel()
+        }
 
         if (isPaused()) {
             onProgress(
@@ -310,11 +338,12 @@ class SegmentWorker(
             onProgress(0L, resolvedTotal, listOf(ChunkProgress(0, 0L, resolvedTotal, false)))
 
             body.byteStream().use { input ->
-                FileOutputStream(tempFile, false).use { output ->
+                BufferedOutputStream(FileOutputStream(tempFile, false), diskBufferSize).use { output ->
                     val buffer = ByteArray(ioBufferSize)
                     var read: Int
                     while (input.read(buffer).also { read = it } != -1) {
                         if (isPaused()) {
+                            output.flush()
                             onProgress(
                                 downloaded,
                                 resolvedTotal,
@@ -328,6 +357,7 @@ class SegmentWorker(
                             onProgress(d, t, listOf(ChunkProgress(0, d, t, false)))
                         }
                     }
+                    output.flush()
                 }
             }
         }
@@ -472,7 +502,7 @@ class SegmentWorker(
         onBytesCopied: (Long) -> Unit,
         onPartMerged: (Int) -> Unit
     ) {
-        val buffer = ByteArray(ioBufferSize)
+        val buffer = ByteArray(diskBufferSize)
         sourceFiles.forEachIndexed { index, file ->
             if (file.exists()) {
                 FileInputStream(file).use { input ->
@@ -507,9 +537,30 @@ class SegmentWorker(
         return cleaned.ifBlank { "download.bin" }
     }
 
+    private fun resolveRequestUrl(originalUrl: String): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val useRelay = prefs.getBoolean(KEY_USE_CLOUD_RELAY, true)
+        val relayBase = prefs.getString(KEY_CLOUD_RELAY_URL, DEFAULT_CLOUD_RELAY_URL)
+            ?.trim()
+            .orEmpty()
+
+        if (!useRelay || relayBase.isBlank()) {
+            return originalUrl
+        }
+
+        val cleanBase = relayBase.trimEnd('/')
+        if (originalUrl.startsWith(cleanBase)) {
+            return originalUrl
+        }
+
+        val encodedUrl = URLEncoder.encode(originalUrl, "UTF-8")
+        return "$cleanBase/?url=$encodedUrl"
+    }
+
     private fun buildRequest(url: String, headers: DownloadHeaders): Request.Builder {
+        val finalUrl = resolveRequestUrl(url)
         return Request.Builder()
-            .url(url)
+            .url(finalUrl)
             .apply {
                 if (headers.cookie.isNotBlank()) addHeader("Cookie", headers.cookie)
                 if (headers.userAgent.isNotBlank()) addHeader("User-Agent", headers.userAgent)
@@ -517,7 +568,48 @@ class SegmentWorker(
             }
     }
 
+    private class FastSocketFactory(
+        private val receiveBufferBytes: Int = 256 * 1024
+    ) : SocketFactory() {
+        private val delegate = getDefault()
+
+        private fun configure(socket: Socket): Socket {
+            runCatching {
+                socket.receiveBufferSize = receiveBufferBytes
+                socket.tcpNoDelay = true
+            }
+            return socket
+        }
+
+        override fun createSocket(): Socket = configure(delegate.createSocket())
+
+        override fun createSocket(host: String, port: Int): Socket =
+            configure(delegate.createSocket(host, port))
+
+        override fun createSocket(
+            host: String,
+            port: Int,
+            localHost: InetAddress,
+            localPort: Int
+        ): Socket = configure(delegate.createSocket(host, port, localHost, localPort))
+
+        override fun createSocket(host: InetAddress, port: Int): Socket =
+            configure(delegate.createSocket(host, port))
+
+        override fun createSocket(
+            address: InetAddress,
+            port: Int,
+            localAddress: InetAddress,
+            localPort: Int
+        ): Socket = configure(delegate.createSocket(address, port, localAddress, localPort))
+    }
+
     companion object {
+        private const val PREFS_NAME = "fastbrowser_prefs"
+        private const val KEY_USE_CLOUD_RELAY = "use_cloud_relay"
+        private const val KEY_CLOUD_RELAY_URL = "cloud_relay_url"
+        private const val DEFAULT_CLOUD_RELAY_URL = "https://small-fog-40bc.kundanaimodal.workers.dev"
+
         private fun buildFastClient(context: Context): OkHttpClient {
             val dispatcher = Dispatcher().apply {
                 maxRequests = 64
@@ -525,6 +617,7 @@ class SegmentWorker(
             }
             return OkHttpClient.Builder()
                 .dispatcher(dispatcher)
+                .socketFactory(FastSocketFactory(256 * 1024))
                 .protocols(listOf(Protocol.HTTP_1_1))
                 .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
                 .connectTimeout(20, TimeUnit.SECONDS)
