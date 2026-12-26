@@ -23,12 +23,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Badge
@@ -201,6 +203,26 @@ fun BrowserScreen(
                         expanded = showMenu,
                         onDismissRequest = { showMenu = false }
                     ) {
+                        DropdownMenuItem(
+                            text = { Text("Reload") },
+                            leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
+                            onClick = {
+                                showMenu = false
+                                webView?.reload()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Forward") },
+                            leadingIcon = {
+                                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null)
+                            },
+                            onClick = {
+                                showMenu = false
+                                if (webView?.canGoForward() == true) {
+                                    webView?.goForward()
+                                }
+                            }
+                        )
                         DropdownMenuItem(
                             text = { Text("New Tab") },
                             leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },

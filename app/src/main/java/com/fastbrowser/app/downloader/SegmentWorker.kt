@@ -53,8 +53,10 @@ class SegmentWorker(
     private val refreshStaggerMs = 400L
     private val stallTimeoutMs = 5_000L
     private val maxConsecutiveErrors = 20
+    private val maxRateLimitRetries = 60
 
     private class RangeNotSupportedException : Exception()
+    private class RateLimitedException(code: Int) : IOException("Rate limited: HTTP $code")
 
     suspend fun download(
         task: DownloadTask,
@@ -235,6 +237,7 @@ class SegmentWorker(
         var currentWrittenByte = chunkStartByte + localWritten
         val refreshIntervalMs = baseRefreshIntervalMs + (index * refreshStaggerMs)
         var consecutiveErrors = 0
+        var rateLimitRetries = 0
         var activeUrl = task.url
         val buffer = ByteArray(bufferSize)
 
@@ -299,6 +302,9 @@ class SegmentWorker(
                             activeUrl = task.url
                             throw IOException("Chunk $index HTTP ${response.code}, retrying original URL")
                         }
+                        if (response.code == 429 || response.code == 503) {
+                            throw RateLimitedException(response.code)
+                        }
                         if (response.code != 206) {
                             throw IOException("Chunk $index HTTP ${response.code}")
                         }
@@ -330,11 +336,7 @@ class SegmentWorker(
                                 lastByteTimeMs.set(System.currentTimeMillis())
 
                                 val currentTotal = totalDownloaded.addAndGet(read.toLong())
-                                emitThrottledProgress(
-                                    downloaded = currentTotal,
-                                    total = totalBytes,
-                                    lastEmitMs = lastEmitMs
-                                ) {
+                                emitThrottledProgress(lastEmitMs) {
                                     onProgress(
                                         currentTotal,
                                         totalBytes,
@@ -363,17 +365,35 @@ class SegmentWorker(
                     throw e
                 } catch (e: RangeNotSupportedException) {
                     throw e
+                } catch (e: RateLimitedException) {
+                    if (isPaused()) break
+                    rateLimitRetries++
+                    if (rateLimitRetries > maxRateLimitRetries) throw e
+                    delay(1500L)
                 } catch (e: IOException) {
                     if (isPaused()) break
 
                     if (refreshTriggered.get()) {
-                        if (bytesThisAttempt > 0L) consecutiveErrors = 0
+                        if (bytesThisAttempt > 0L) {
+                            consecutiveErrors = 0
+                            rateLimitRetries = 0
+                        }
                     } else if (stallTriggered.get()) {
-                        if (bytesThisAttempt > 0L) consecutiveErrors = 0 else consecutiveErrors++
+                        if (bytesThisAttempt > 0L) {
+                            consecutiveErrors = 0
+                            rateLimitRetries = 0
+                        } else {
+                            consecutiveErrors++
+                        }
                         if (consecutiveErrors > maxConsecutiveErrors) throw e
                         delay(minOf(consecutiveErrors * 300L, 2000L))
                     } else {
-                        if (bytesThisAttempt > 0L) consecutiveErrors = 0 else consecutiveErrors++
+                        if (bytesThisAttempt > 0L) {
+                            consecutiveErrors = 0
+                            rateLimitRetries = 0
+                        } else {
+                            consecutiveErrors++
+                        }
                         if (consecutiveErrors > maxConsecutiveErrors) throw e
                         delay(minOf(consecutiveErrors * 500L, 3000L))
                     }
@@ -456,7 +476,7 @@ class SegmentWorker(
                             }
                             output.write(buffer, 0, read)
                             downloaded += read
-                            emitThrottledProgress(downloaded, resolvedTotal, lastEmitMs) {
+                            emitThrottledProgress(lastEmitMs) {
                                 onProgress(downloaded, resolvedTotal, emptyList())
                             }
                         }
@@ -493,8 +513,6 @@ class SegmentWorker(
     }
 
     private fun emitThrottledProgress(
-        downloaded: Long,
-        total: Long,
         lastEmitMs: AtomicLong,
         emit: () -> Unit
     ) {
