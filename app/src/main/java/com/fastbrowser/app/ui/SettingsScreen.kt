@@ -23,6 +23,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -47,27 +48,37 @@ data class BrowserSettings(
     val popupBlockEnabled: Boolean = true,
     val javaScriptEnabled: Boolean = true,
     val desktopMode: Boolean = false,
-    val searchEngine: SearchEngine = SearchEngine.GOOGLE
+    val searchEngine: SearchEngine = SearchEngine.GOOGLE,
+    val useCloudRelay: Boolean = true,
+    val cloudRelayUrl: String = SettingsStore.DEFAULT_CLOUD_RELAY_URL
 )
 
 object SettingsStore {
+    const val DEFAULT_CLOUD_RELAY_URL = "https://small-fog-40bc.kundanaimodal.workers.dev"
+
     private const val PREFS_NAME = "fastbrowser_prefs"
     private const val KEY_AD_BLOCK = "ad_block"
     private const val KEY_POPUP_BLOCK = "popup_block"
     private const val KEY_JAVASCRIPT = "javascript"
     private const val KEY_DESKTOP_MODE = "desktop_mode"
     private const val KEY_SEARCH_ENGINE = "search_engine"
+    private const val KEY_USE_CLOUD_RELAY = "use_cloud_relay"
+    private const val KEY_CLOUD_RELAY_URL = "cloud_relay_url"
 
     fun load(context: Context): BrowserSettings {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val engineName = prefs.getString(KEY_SEARCH_ENGINE, SearchEngine.GOOGLE.name)
         val engine = SearchEngine.entries.firstOrNull { it.name == engineName } ?: SearchEngine.GOOGLE
+        val savedRelayUrl = prefs.getString(KEY_CLOUD_RELAY_URL, DEFAULT_CLOUD_RELAY_URL)
+            ?: DEFAULT_CLOUD_RELAY_URL
         return BrowserSettings(
             adBlockEnabled = prefs.getBoolean(KEY_AD_BLOCK, true),
             popupBlockEnabled = prefs.getBoolean(KEY_POPUP_BLOCK, true),
             javaScriptEnabled = prefs.getBoolean(KEY_JAVASCRIPT, true),
             desktopMode = prefs.getBoolean(KEY_DESKTOP_MODE, false),
-            searchEngine = engine
+            searchEngine = engine,
+            useCloudRelay = prefs.getBoolean(KEY_USE_CLOUD_RELAY, true),
+            cloudRelayUrl = savedRelayUrl
         )
     }
 
@@ -79,6 +90,8 @@ object SettingsStore {
             .putBoolean(KEY_JAVASCRIPT, settings.javaScriptEnabled)
             .putBoolean(KEY_DESKTOP_MODE, settings.desktopMode)
             .putString(KEY_SEARCH_ENGINE, settings.searchEngine.name)
+            .putBoolean(KEY_USE_CLOUD_RELAY, settings.useCloudRelay)
+            .putString(KEY_CLOUD_RELAY_URL, settings.cloudRelayUrl)
             .apply()
     }
 }
@@ -175,6 +188,26 @@ fun SettingsScreen(
                     )
                 }
             }
+
+            HorizontalDivider()
+            Text("Cloud Relay (Speed Boost)", style = MaterialTheme.typography.titleMedium)
+
+            SettingSwitchRow(
+                title = "Use Cloud Relay",
+                subtitle = "Route downloads via Cloudflare Worker to bypass IP throttling",
+                checked = settings.useCloudRelay,
+                onCheckedChange = { onSettingsChange(settings.copy(useCloudRelay = it)) }
+            )
+
+            OutlinedTextField(
+                value = settings.cloudRelayUrl,
+                onValueChange = { onSettingsChange(settings.copy(cloudRelayUrl = it)) },
+                label = { Text("Cloudflare Worker URL") },
+                placeholder = { Text(SettingsStore.DEFAULT_CLOUD_RELAY_URL) },
+                singleLine = true,
+                enabled = settings.useCloudRelay,
+                modifier = Modifier.fillMaxWidth()
+            )
 
             HorizontalDivider()
             Text("Storage", style = MaterialTheme.typography.titleMedium)
