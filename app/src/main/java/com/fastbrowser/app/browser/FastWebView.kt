@@ -122,15 +122,8 @@ fun FastWebView(
                         if (!reqUrl.startsWith("http://") && !reqUrl.startsWith("https://")) {
                             return true
                         }
-                        if (adBlockFilter.shouldBlock(reqUrl)) {
-                            return true
-                        }
-                        if (pageState.blockPopups && !req.hasGesture() &&
-                            adBlockFilter.isBlockedOrSuspiciousPopup(
-                                targetUrl = reqUrl,
-                                currentPageUrl = pageState.currentPageUrl,
-                                isFromAnchorTap = false
-                            )
+                        if (adBlockFilter.shouldBlock(reqUrl) ||
+                            (pageState.blockPopups && adBlockFilter.isObviousAdRedirect(reqUrl))
                         ) {
                             return true
                         }
@@ -206,12 +199,6 @@ fun FastWebView(
                             return false
                         }
                         val mainWebView = view ?: return false
-                        val hitType = mainWebView.hitTestResult?.type ?: WebView.HitTestResult.UNKNOWN_TYPE
-                        val isFromAnchorTap = hitType == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
-                            hitType == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
-
-                        // If user tapped a non-link element (e.g. click-hijack listener on div/body),
-                        // only allow if we verify it's a legitimate same-site or download target.
                         val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
 
                         val tempWebView = WebView(mainWebView.context)
@@ -236,13 +223,7 @@ fun FastWebView(
                             if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
                                 return
                             }
-                            if (pageState.blockPopups &&
-                                adBlockFilter.isBlockedOrSuspiciousPopup(
-                                    targetUrl = targetUrl,
-                                    currentPageUrl = pageState.currentPageUrl,
-                                    isFromAnchorTap = isFromAnchorTap
-                                )
-                            ) {
+                            if (pageState.blockPopups && adBlockFilter.isObviousAdRedirect(targetUrl)) {
                                 return
                             }
                             if (!isDirectDownload) {

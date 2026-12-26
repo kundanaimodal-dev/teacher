@@ -35,6 +35,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicLongArray
 
 class SegmentWorker(
     private val context: Context,
@@ -56,7 +57,9 @@ class SegmentWorker(
     suspend fun download(
         task: DownloadTask,
         isPaused: () -> Boolean,
-        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+        onModeDetected: (segmentCount: Int) -> Unit = {},
+        onStatusChange: (DownloadStatus) -> Unit = {},
+        onProgress: (downloadedBytes: Long, totalBytes: Long, chunkProgress: List<Float>) -> Unit
     ): DownloadStatus = withContext(Dispatchers.IO) {
         try {
             // Single GET Range=0-0 probe: resolves final CDN URL, checks 206 support, and reuses 200 stream directly
@@ -74,15 +77,18 @@ class SegmentWorker(
                 probeResponse.close()
 
                 if (totalBytes >= minSegmentedBytes) {
+                    onModeDetected(segmentCount)
                     return@withContext try {
                         downloadSegmented(
                             task = task.copy(url = resolvedUrl),
                             totalBytes = totalBytes,
                             isPaused = isPaused,
+                            onStatusChange = onStatusChange,
                             onProgress = onProgress
                         )
                     } catch (_: RangeNotSupportedException) {
                         File(context.cacheDir, "dl_${task.id}").deleteRecursively()
+                        onModeDetected(1)
                         downloadSingleStream(
                             task = task,
                             totalBytes = totalBytes,
@@ -91,6 +97,7 @@ class SegmentWorker(
                         )
                     }
                 } else {
+                    onModeDetected(1)
                     return@withContext downloadSingleStream(
                         task = task.copy(url = resolvedUrl),
                         totalBytes = totalBytes,
@@ -99,6 +106,7 @@ class SegmentWorker(
                     )
                 }
             } else if (probeResponse.isSuccessful) {
+                onModeDetected(1)
                 // Server returned 200 OK instead of 206 — stream this exact response directly without reopening
                 return@withContext streamSingleResponse(
                     task = task,
@@ -109,6 +117,7 @@ class SegmentWorker(
                 )
             } else {
                 probeResponse.close()
+                onModeDetected(1)
                 // Fallback clean GET (without Range header) in case server rejected Range probe
                 return@withContext downloadSingleStream(
                     task = task,
@@ -134,22 +143,29 @@ class SegmentWorker(
         task: DownloadTask,
         totalBytes: Long,
         isPaused: () -> Boolean,
-        onProgress: (Long, Long) -> Unit
+        onStatusChange: (DownloadStatus) -> Unit,
+        onProgress: (Long, Long, List<Float>) -> Unit
     ): DownloadStatus = coroutineScope {
         val partDir = File(context.cacheDir, "dl_${task.id}").apply { mkdirs() }
         val segmentSize = totalBytes / segmentCount
         val totalDownloaded = AtomicLong(0L)
         val lastEmitMs = AtomicLong(0L)
+        val chunkWrittenBytes = AtomicLongArray(segmentCount)
+        val chunkExpectedBytes = LongArray(segmentCount)
 
-        val existingBytes = (0 until segmentCount).sumOf { index ->
+        var existingSum = 0L
+        for (index in 0 until segmentCount) {
             val startByte = index * segmentSize
             val endByte = if (index == segmentCount - 1) totalBytes - 1 else (startByte + segmentSize - 1)
             val expectedLen = (endByte - startByte) + 1
+            chunkExpectedBytes[index] = expectedLen
             val partFile = File(partDir, "part_$index")
-            if (partFile.exists()) partFile.length().coerceAtMost(expectedLen) else 0L
+            val existing = if (partFile.exists()) partFile.length().coerceAtMost(expectedLen) else 0L
+            chunkWrittenBytes.set(index, existing)
+            existingSum += existing
         }
-        totalDownloaded.set(existingBytes)
-        onProgress(existingBytes, totalBytes)
+        totalDownloaded.set(existingSum)
+        onProgress(existingSum, totalBytes, snapshotChunks(chunkWrittenBytes, chunkExpectedBytes))
 
         val jobs = (0 until segmentCount).map { index ->
             async(Dispatchers.IO) {
@@ -160,6 +176,8 @@ class SegmentWorker(
                     segmentSize = segmentSize,
                     totalBytes = totalBytes,
                     totalDownloaded = totalDownloaded,
+                    chunkWrittenBytes = chunkWrittenBytes,
+                    chunkExpectedBytes = chunkExpectedBytes,
                     lastEmitMs = lastEmitMs,
                     isPaused = isPaused,
                     onProgress = onProgress
@@ -170,14 +188,15 @@ class SegmentWorker(
         jobs.awaitAll()
 
         if (isPaused()) {
-            onProgress(totalDownloaded.get(), totalBytes)
+            onProgress(totalDownloaded.get(), totalBytes, snapshotChunks(chunkWrittenBytes, chunkExpectedBytes))
             return@coroutineScope DownloadStatus.PAUSED
         }
 
+        onProgress(totalBytes, totalBytes, List(segmentCount) { 1f })
+        onStatusChange(DownloadStatus.MERGING)
         val partFiles = (0 until segmentCount).map { File(partDir, "part_$it") }
         writeToPublicDownloads(task.fileName, partFiles)
         partDir.deleteRecursively()
-        onProgress(totalBytes, totalBytes)
         DownloadStatus.COMPLETED
     }
 
@@ -188,9 +207,11 @@ class SegmentWorker(
         segmentSize: Long,
         totalBytes: Long,
         totalDownloaded: AtomicLong,
+        chunkWrittenBytes: AtomicLongArray,
+        chunkExpectedBytes: LongArray,
         lastEmitMs: AtomicLong,
         isPaused: () -> Boolean,
-        onProgress: (Long, Long) -> Unit
+        onProgress: (Long, Long, List<Float>) -> Unit
     ) = coroutineScope {
         val chunkStartByte = index * segmentSize
         val chunkEndByte = if (index == segmentCount - 1) totalBytes - 1 else (chunkStartByte + segmentSize - 1)
@@ -284,10 +305,21 @@ class SegmentWorker(
                                 localWritten += read
                                 currentWrittenByte += read
                                 bytesThisAttempt += read
+                                chunkWrittenBytes.set(index, localWritten)
                                 lastByteTimeMs.set(System.currentTimeMillis())
 
                                 val currentTotal = totalDownloaded.addAndGet(read.toLong())
-                                emitThrottledProgress(currentTotal, totalBytes, lastEmitMs, onProgress)
+                                emitThrottledProgress(
+                                    downloaded = currentTotal,
+                                    total = totalBytes,
+                                    lastEmitMs = lastEmitMs
+                                ) {
+                                    onProgress(
+                                        currentTotal,
+                                        totalBytes,
+                                        snapshotChunks(chunkWrittenBytes, chunkExpectedBytes)
+                                    )
+                                }
 
                                 if (System.currentTimeMillis() - connectionStartMs >= refreshIntervalMs) {
                                     refreshTriggered.set(true)
@@ -335,7 +367,7 @@ class SegmentWorker(
         task: DownloadTask,
         totalBytes: Long,
         isPaused: () -> Boolean,
-        onProgress: (Long, Long) -> Unit
+        onProgress: (Long, Long, List<Float>) -> Unit
     ): DownloadStatus = coroutineScope {
         val request = buildRequest(task.url, task.headers).build()
         val activeCall = client.newCall(request)
@@ -365,7 +397,7 @@ class SegmentWorker(
         response: Response,
         knownTotalBytes: Long,
         isPaused: () -> Boolean,
-        onProgress: (Long, Long) -> Unit
+        onProgress: (Long, Long, List<Float>) -> Unit
     ): DownloadStatus = coroutineScope {
         val tempFile = File(context.cacheDir, "single_${task.id}.part")
         val lastEmitMs = AtomicLong(0L)
@@ -390,7 +422,7 @@ class SegmentWorker(
                     resolvedTotal = body.contentLength()
                 }
 
-                onProgress(0L, resolvedTotal)
+                onProgress(0L, resolvedTotal, emptyList())
 
                 body.byteStream().use { input ->
                     FileOutputStream(tempFile, false).use { output ->
@@ -398,19 +430,21 @@ class SegmentWorker(
                         var read: Int
                         while (input.read(buffer).also { read = it } != -1) {
                             if (isPaused()) {
-                                onProgress(downloaded, resolvedTotal)
+                                onProgress(downloaded, resolvedTotal, emptyList())
                                 return@coroutineScope DownloadStatus.PAUSED
                             }
                             output.write(buffer, 0, read)
                             downloaded += read
-                            emitThrottledProgress(downloaded, resolvedTotal, lastEmitMs, onProgress)
+                            emitThrottledProgress(downloaded, resolvedTotal, lastEmitMs) {
+                                onProgress(downloaded, resolvedTotal, emptyList())
+                            }
                         }
                     }
                 }
             }
         } catch (e: IOException) {
             if (isPaused()) {
-                onProgress(downloaded, resolvedTotal)
+                onProgress(downloaded, resolvedTotal, emptyList())
                 return@coroutineScope DownloadStatus.PAUSED
             }
             throw e
@@ -419,27 +453,34 @@ class SegmentWorker(
         }
 
         if (isPaused()) {
-            onProgress(downloaded, resolvedTotal)
+            onProgress(downloaded, resolvedTotal, emptyList())
             return@coroutineScope DownloadStatus.PAUSED
         }
 
         writeToPublicDownloads(task.fileName, listOf(tempFile))
         tempFile.delete()
         val finalTotal = if (resolvedTotal > 0L) resolvedTotal else downloaded
-        onProgress(downloaded, finalTotal)
+        onProgress(downloaded, finalTotal, emptyList())
         DownloadStatus.COMPLETED
+    }
+
+    private fun snapshotChunks(written: AtomicLongArray, expected: LongArray): List<Float> {
+        return List(expected.size) { i ->
+            val exp = expected[i]
+            if (exp <= 0L) 1f else (written.get(i).toFloat() / exp.toFloat()).coerceIn(0f, 1f)
+        }
     }
 
     private fun emitThrottledProgress(
         downloaded: Long,
         total: Long,
         lastEmitMs: AtomicLong,
-        onProgress: (Long, Long) -> Unit
+        emit: () -> Unit
     ) {
         val now = System.currentTimeMillis()
         val prev = lastEmitMs.get()
         if (now - prev >= progressThrottleMs && lastEmitMs.compareAndSet(prev, now)) {
-            onProgress(downloaded, total)
+            emit()
         }
     }
 

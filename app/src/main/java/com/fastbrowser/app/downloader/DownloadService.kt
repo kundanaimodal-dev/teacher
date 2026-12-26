@@ -137,8 +137,17 @@ class DownloadService : Service() {
             val resultStatus = segmentWorker.download(
                 task = task,
                 isPaused = { pausedFlags[task.id] == true },
-                onProgress = { downloaded, total ->
-                    updateTaskProgress(task.id, downloaded, total)
+                onModeDetected = { segments ->
+                    updateTaskSegments(task.id, segments)
+                },
+                onStatusChange = { status ->
+                    updateTaskStatus(task.id, status)
+                    if (status == DownloadStatus.MERGING) {
+                        updateNotificationThrottled("Merging chunks: ${task.fileName}", 100)
+                    }
+                },
+                onProgress = { downloaded, total, chunkProgress ->
+                    updateTaskProgress(task.id, downloaded, total, chunkProgress)
                     val percent = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else 0
                     updateNotificationThrottled("Downloading ${task.fileName}", percent)
                 }
@@ -154,7 +163,9 @@ class DownloadService : Service() {
 
     private fun stopForegroundIfIdle() {
         val hasRunning = _tasks.value.any {
-            it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED
+            it.status == DownloadStatus.DOWNLOADING ||
+                it.status == DownloadStatus.MERGING ||
+                it.status == DownloadStatus.QUEUED
         }
         if (!hasRunning && activeJobs.isEmpty()) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -162,10 +173,31 @@ class DownloadService : Service() {
         }
     }
 
-    private fun updateTaskProgress(id: String, downloaded: Long, total: Long) {
+    private fun updateTaskSegments(id: String, segments: Int) {
         _tasks.update { list ->
             list.map {
-                if (it.id == id) it.copy(downloadedBytes = downloaded, totalBytes = total) else it
+                if (it.id == id) it.copy(activeSegments = segments) else it
+            }
+        }
+    }
+
+    private fun updateTaskProgress(
+        id: String,
+        downloaded: Long,
+        total: Long,
+        chunkProgress: List<Float>
+    ) {
+        _tasks.update { list ->
+            list.map {
+                if (it.id == id) {
+                    it.copy(
+                        downloadedBytes = downloaded,
+                        totalBytes = total,
+                        chunkProgress = chunkProgress
+                    )
+                } else {
+                    it
+                }
             }
         }
     }

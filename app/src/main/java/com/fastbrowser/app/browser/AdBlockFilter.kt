@@ -436,19 +436,14 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         return false
     }
 
-    fun isBlockedOrSuspiciousPopup(
-        targetUrl: String,
-        currentPageUrl: String,
-        isFromAnchorTap: Boolean
-    ): Boolean {
-        if (!enabled) return false
+    fun isObviousAdRedirect(targetUrl: String): Boolean {
+        if (!enabled || targetUrl.isBlank()) return false
         if (shouldBlock(targetUrl)) return true
 
         val targetUri = Uri.parse(targetUrl.lowercase())
         val targetHost = targetUri.host ?: return false
         if (isSafeHost(targetHost)) return false
 
-        // Direct media files should not be blocked as popups
         val cleanPath = targetUri.path.orEmpty().lowercase()
         if (cleanPath.endsWith(".mp4") || cleanPath.endsWith(".mkv") ||
             cleanPath.endsWith(".apk") || cleanPath.endsWith(".zip") ||
@@ -457,29 +452,15 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
             return false
         }
 
-        val currentHost = Uri.parse(currentPageUrl.lowercase()).host
-        val isCrossDomain = !currentHost.isNullOrBlank() &&
-            targetHost != currentHost &&
-            !targetHost.endsWith(".$currentHost") &&
-            !currentHost.endsWith(".$targetHost")
-
-        if (!isCrossDomain) return false
-
-        // If user did NOT tap a real <a> link (click-hijack on body/div/script), block cross-domain popups
-        if (!isFromAnchorTap) {
-            _blockedCount.update { it + 1 }
-            return true
-        }
-
         val query = targetUri.query.orEmpty()
         val tld = targetHost.substringAfterLast('.', "")
         val hasTrackerQuery = query.contains("zoneid=") || query.contains("clickid=") ||
             query.contains("subid=") || query.contains("pop=") ||
             query.contains("aff_id=") || query.contains("bannerid=")
-        val hasAdRedirectPath = cleanPath.contains("/afu") || cleanPath.contains("/pop") ||
-            cleanPath.contains("/clk") || cleanPath.contains("/jump")
+        val hasAdRedirectPath = cleanPath.contains("/afu.php") || cleanPath.contains("/popunder") ||
+            cleanPath.contains("/pop.php")
 
-        if (hasTrackerQuery || hasAdRedirectPath || (tld in suspiciousAdTlds && query.length > 25)) {
+        if (hasTrackerQuery || hasAdRedirectPath || (tld in suspiciousAdTlds && query.length > 40)) {
             _blockedCount.update { it + 1 }
             return true
         }
@@ -517,25 +498,30 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
                 if (window.__fastBrowserPopupGuard) return;
                 window.__fastBrowserPopupGuard = true;
                 var origOpen = window.open;
-                var safeHosts = ['hubcloud', 'hubdrive', 'gdflix', 'filepress', 'pixeldrain',
-                    'buzzheavier', 'gofile', 'mediafire', 'mega.nz', 'google.com', 'indown'];
+                var lastUserTapAt = 0;
+                var markTap = function() { lastUserTapAt = Date.now(); };
+                document.addEventListener('pointerdown', markTap, true);
+                document.addEventListener('touchstart', markTap, true);
+                document.addEventListener('click', markTap, true);
+
+                var adMarkers = ['popads', 'popcash', 'popunder', 'adsterra', 'propeller',
+                    'exoclick', 'onclk', 'onclick', 'doubleclick', 'realsrv', 'magsrv',
+                    'tsyndicate', 'monetag', 'highperformanceformat', 'effectivegatecpm',
+                    'profitablegatecpm', 'zoneid=', 'clickid='];
+
                 window.open = function(url, target, features) {
                     var u = (url || '').toString().trim();
                     var lower = u.toLowerCase();
                     if (!lower || lower === 'about:blank' || lower.indexOf('javascript:') === 0) {
                         return null;
                     }
-                    try {
-                        var parsed = new URL(u, window.location.href);
-                        var isSameHost = parsed.hostname === window.location.hostname;
-                        var isSafe = safeHosts.some(function(k) {
-                            return parsed.hostname.indexOf(k) !== -1;
-                        });
-                        var isMedia = /\.(mp4|mkv|m3u8|zip|apk|pdf)(\?|$)/i.test(parsed.pathname);
-                        if (!isSameHost && !isSafe && !isMedia) {
+                    for (var i = 0; i < adMarkers.length; i++) {
+                        if (lower.indexOf(adMarkers[i]) !== -1) {
                             return null;
                         }
-                    } catch (e) {
+                    }
+                    // Allow user-initiated clicks (like "Get Link" buttons), block background auto-popups
+                    if (Date.now() - lastUserTapAt > 2500) {
                         return null;
                     }
                     return origOpen ? origOpen.call(window, url, target, features) : null;
