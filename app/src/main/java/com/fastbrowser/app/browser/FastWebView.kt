@@ -196,16 +196,47 @@ fun FastWebView(
                         isUserGesture: Boolean,
                         resultMsg: Message?
                     ): Boolean {
-                        if (!pageState.blockPopups) return false
                         if (!isUserGesture) return false
-                        val hitUrl = view?.hitTestResult?.extra
-                        if (!hitUrl.isNullOrBlank() &&
-                            (hitUrl.startsWith("http://") || hitUrl.startsWith("https://")) &&
-                            !adBlockFilter.shouldBlock(hitUrl)
-                        ) {
-                            view.loadUrl(hitUrl)
+                        val mainWebView = view ?: return false
+                        val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+
+                        val tempWebView = WebView(mainWebView.context)
+                        tempWebView.webViewClient = object : WebViewClient() {
+                            private var handled = false
+
+                            private fun handleTargetUrl(targetUrl: String?) {
+                                if (handled) return
+                                handled = true
+                                if (!targetUrl.isNullOrBlank() &&
+                                    (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) &&
+                                    !adBlockFilter.shouldBlock(targetUrl)
+                                ) {
+                                    mainWebView.loadUrl(targetUrl)
+                                }
+                                tempWebView.stopLoading()
+                                tempWebView.destroy()
+                            }
+
+                            override fun shouldOverrideUrlLoading(
+                                tempView: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                handleTargetUrl(request?.url?.toString())
+                                return true
+                            }
+
+                            override fun onPageStarted(
+                                tempView: WebView?,
+                                targetUrl: String?,
+                                favicon: Bitmap?
+                            ) {
+                                handleTargetUrl(targetUrl)
+                            }
                         }
-                        return false
+
+                        transport.webView = tempWebView
+                        resultMsg.sendToTarget()
+                        return true
                     }
                 }
 
