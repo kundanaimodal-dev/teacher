@@ -52,12 +52,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -65,10 +67,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.fastbrowser.app.browser.AdBlockFilter
 import com.fastbrowser.app.browser.FastWebView
 import com.fastbrowser.app.browser.RequestSniffer
@@ -99,7 +104,8 @@ fun BrowserScreen(
 
     var inputText by remember(activeTab.id) { mutableStateOf(activeTab.url) }
     var progress by remember { mutableIntStateOf(100) }
-    var webView by remember { mutableStateOf<WebView?>(null) }
+    val tabWebViews = remember { mutableStateMapOf<String, WebView>() }
+    val activeWebView = tabWebViews[activeTab.id]
     var showSheet by remember { mutableStateOf(false) }
     var showTabsSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
@@ -109,20 +115,56 @@ fun BrowserScreen(
     val requestSniffer = remember { RequestSniffer() }
     val detectedItems by requestSniffer.detectedItems.collectAsState()
     val focusManager = LocalFocusManager.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(activeTab.id, activeTab.url) {
+        inputText = activeTab.url
+        activeWebView?.let { onWebViewCreated(it) }
+    }
 
     LaunchedEffect(tabs.toList(), activeTabIndex) {
         TabStore.save(context, tabs.toList(), activeTabIndex)
     }
 
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                TabStore.save(context, tabs.toList(), activeTabIndex)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            TabStore.save(context, tabs.toList(), activeTabIndex)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     fun navigateToUrl(targetUrl: String) {
         if (targetUrl == activeTab.url) {
-            webView?.loadUrl(targetUrl)
+            activeWebView?.loadUrl(targetUrl)
         } else {
             tabs[activeTabIndex] = activeTab.copy(url = targetUrl)
             TabStore.save(context, tabs.toList(), activeTabIndex)
         }
         inputText = targetUrl
         focusManager.clearFocus()
+    }
+
+    fun closeTabAt(index: Int) {
+        if (tabs.size <= 1 || index !in tabs.indices) return
+        val closingTab = tabs[index]
+        val parentIdx = closingTab.parentTabId?.let { pid -> tabs.indexOfFirst { it.id == pid } } ?: -1
+        tabWebViews.remove(closingTab.id)
+        tabs.removeAt(index)
+        activeTabIndex = when {
+            parentIdx != -1 -> {
+                if (parentIdx > index) parentIdx - 1 else parentIdx
+            }
+            activeTabIndex >= tabs.size -> tabs.lastIndex
+            index < activeTabIndex -> activeTabIndex - 1
+            else -> activeTabIndex
+        }.coerceIn(0, tabs.lastIndex)
+        TabStore.save(context, tabs.toList(), activeTabIndex)
     }
 
     fun navigateToInput() {
@@ -212,7 +254,7 @@ fun BrowserScreen(
                             leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
                             onClick = {
                                 showMenu = false
-                                webView?.reload()
+                                activeWebView?.reload()
                             }
                         )
                         DropdownMenuItem(
@@ -222,8 +264,8 @@ fun BrowserScreen(
                             },
                             onClick = {
                                 showMenu = false
-                                if (webView?.canGoForward() == true) {
-                                    webView?.goForward()
+                                if (activeWebView?.canGoForward() == true) {
+                                    activeWebView.goForward()
                                 }
                             }
                         )
@@ -265,45 +307,83 @@ fun BrowserScreen(
                 )
             }
 
-            key(activeTab.id) {
-                val tabId = activeTab.id
-                FastWebView(
-                    url = activeTab.url,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    isActive = isActive,
-                    javaScriptEnabled = browserSettings.javaScriptEnabled,
-                    popupBlockEnabled = browserSettings.popupBlockEnabled,
-                    desktopMode = browserSettings.desktopMode,
-                    requestSniffer = requestSniffer,
-                    adBlockFilter = adBlockFilter,
-                    onUrlChange = { newUrl ->
-                        val idx = tabs.indexOfFirst { it.id == tabId }
-                        if (idx != -1) {
-                            tabs[idx] = tabs[idx].copy(url = newUrl)
-                            if (idx == activeTabIndex) {
-                                inputText = newUrl
-                            }
-                        }
-                    },
-                    onPageVisited = { visitedUrl, pageTitle ->
-                        val idx = tabs.indexOfFirst { it.id == tabId }
-                        if (idx != -1) {
-                            tabs[idx] = tabs[idx].copy(
-                                url = visitedUrl,
-                                title = pageTitle
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                tabs.forEachIndexed { index, tab ->
+                    val isCurrentTab = index == activeTabIndex
+                    key(tab.id) {
+                        var hasActivated by remember { mutableStateOf(isCurrentTab) }
+                        if (isCurrentTab) hasActivated = true
+
+                        if (hasActivated) {
+                            val tabId = tab.id
+                            FastWebView(
+                                url = tab.url,
+                                initialReferer = tab.initialReferer,
+                                modifier = Modifier.fillMaxSize(),
+                                isActive = isActive && isCurrentTab,
+                                isCurrentTab = isCurrentTab,
+                                canCloseTabOnBack = tab.parentTabId != null && tabs.size > 1,
+                                javaScriptEnabled = browserSettings.javaScriptEnabled,
+                                popupBlockEnabled = browserSettings.popupBlockEnabled,
+                                desktopMode = browserSettings.desktopMode,
+                                requestSniffer = requestSniffer,
+                                adBlockFilter = adBlockFilter,
+                                onUrlChange = { newUrl ->
+                                    val idx = tabs.indexOfFirst { it.id == tabId }
+                                    if (idx != -1) {
+                                        tabs[idx] = tabs[idx].copy(url = newUrl)
+                                        TabStore.save(context, tabs.toList(), activeTabIndex)
+                                        if (idx == activeTabIndex) {
+                                            inputText = newUrl
+                                        }
+                                    }
+                                },
+                                onPageVisited = { visitedUrl, pageTitle ->
+                                    val idx = tabs.indexOfFirst { it.id == tabId }
+                                    if (idx != -1) {
+                                        tabs[idx] = tabs[idx].copy(
+                                            url = visitedUrl,
+                                            title = pageTitle
+                                        )
+                                        TabStore.save(context, tabs.toList(), activeTabIndex)
+                                    }
+                                    historyItems = HistoryStore.recordVisit(context, pageTitle, visitedUrl)
+                                },
+                                onOpenNewTab = { newTabUrl, referer ->
+                                    tabs.add(
+                                        BrowserTab(
+                                            url = newTabUrl,
+                                            parentTabId = tabId,
+                                            initialReferer = referer
+                                        )
+                                    )
+                                    activeTabIndex = tabs.lastIndex
+                                    TabStore.save(context, tabs.toList(), activeTabIndex)
+                                },
+                                onCloseTabOnBack = {
+                                    val idx = tabs.indexOfFirst { it.id == tabId }
+                                    if (idx != -1) {
+                                        closeTabAt(idx)
+                                    }
+                                },
+                                onDownloadDetected = { showSheet = true },
+                                onProgressChange = { p ->
+                                    if (isCurrentTab) progress = p
+                                },
+                                onWebViewCreated = { created ->
+                                    tabWebViews[tabId] = created
+                                    if (isCurrentTab) {
+                                        onWebViewCreated(created)
+                                    }
+                                }
                             )
                         }
-                        historyItems = HistoryStore.recordVisit(context, pageTitle, visitedUrl)
-                    },
-                    onDownloadDetected = { showSheet = true },
-                    onProgressChange = { progress = it },
-                    onWebViewCreated = {
-                        webView = it
-                        onWebViewCreated(it)
                     }
-                )
+                }
             }
         }
     }
@@ -454,15 +534,7 @@ fun BrowserScreen(
                                 )
                             }
                             if (tabs.size > 1) {
-                                IconButton(onClick = {
-                                    tabs.removeAt(index)
-                                    if (activeTabIndex >= tabs.size) {
-                                        activeTabIndex = tabs.lastIndex
-                                    } else if (index < activeTabIndex) {
-                                        activeTabIndex -= 1
-                                    }
-                                    TabStore.save(context, tabs.toList(), activeTabIndex)
-                                }) {
+                                IconButton(onClick = { closeTabAt(index) }) {
                                     Icon(imageVector = Icons.Default.Close, contentDescription = "Close Tab")
                                 }
                             }

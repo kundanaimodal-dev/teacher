@@ -56,7 +56,9 @@ data class BrowserSettings(
 data class BrowserTab(
     val id: String = UUID.randomUUID().toString(),
     val url: String = "https://www.google.com",
-    val title: String = "New Tab"
+    val title: String = "New Tab",
+    val parentTabId: String? = null,
+    val initialReferer: String = ""
 )
 
 data class HistoryItem(
@@ -147,7 +149,7 @@ object TabStore {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_TABS_JSON, root.toString())
-                .apply()
+                .commit()
         }
     }
 }
@@ -193,7 +195,7 @@ object HistoryStore {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(KEY_HISTORY_JSON)
-            .apply()
+            .commit()
     }
 
     private fun saveAll(context: Context, items: List<HistoryItem>) {
@@ -211,7 +213,7 @@ object HistoryStore {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_HISTORY_JSON, arr.toString())
-                .apply()
+                .commit()
         }
     }
 }

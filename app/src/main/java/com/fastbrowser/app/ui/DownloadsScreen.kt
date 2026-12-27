@@ -61,6 +61,7 @@ fun DownloadsScreen(onBack: () -> Unit) {
     val lastBytes = remember { mutableStateMapOf<String, Long>() }
 
     LaunchedEffect(Unit) {
+        DownloadService.restoreIfEmpty(context)
         while (true) {
             currentTasks.forEach { task ->
                 if (task.status == DownloadStatus.DOWNLOADING) {

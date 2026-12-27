@@ -1,14 +1,19 @@
 package com.fastbrowser.app.downloader
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import com.fastbrowser.app.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -42,24 +47,59 @@ class DownloadService : Service() {
 
         private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
         val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
+
+        fun restoreIfEmpty(context: Context) {
+            if (_tasks.value.isEmpty()) {
+                val saved = DownloadStore.load(context.applicationContext)
+                if (saved.isNotEmpty()) {
+                    _tasks.value = saved
+                }
+            }
+        }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val pausedFlags = ConcurrentHashMap<String, Boolean>()
     private val lastNotificationMs = AtomicLong(0L)
+    private val lastPersistMs = AtomicLong(0L)
     private lateinit var segmentWorker: SegmentWorker
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
         segmentWorker = SegmentWorker(applicationContext)
+        restoreIfEmpty(applicationContext)
+        val pm = getSystemService(PowerManager::class.java)
+        wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FastBrowser::DownloadWakeLock")?.apply {
+            setReferenceCounted(false)
+        }
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundWithNotification("Preparing download...", 0)
+        startForegroundWithNotification("FastBrowser Download Manager", 0)
+        restoreIfEmpty(applicationContext)
 
-        when (intent?.action) {
+        if (intent == null) {
+            // OS restarted service via START_STICKY while downloads were active — resume incomplete tasks
+            val interrupted = _tasks.value.filter {
+                it.status == DownloadStatus.DOWNLOADING ||
+                    it.status == DownloadStatus.QUEUED ||
+                    it.status == DownloadStatus.MERGING
+            }
+            if (interrupted.isEmpty()) {
+                stopForegroundIfIdle()
+                return START_NOT_STICKY
+            }
+            interrupted.forEach { task ->
+                pausedFlags[task.id] = false
+                startDownloadJob(task)
+            }
+            return START_STICKY
+        }
+
+        when (intent.action) {
             ACTION_START -> {
                 val id = intent.getStringExtra(EXTRA_TASK_ID)
                 val url = intent.getStringExtra(EXTRA_URL)
@@ -108,6 +148,7 @@ class DownloadService : Service() {
                     pausedFlags[id] = true
                     activeJobs.remove(id)?.cancel()
                     _tasks.update { list -> list.filterNot { it.id == id } }
+                    DownloadStore.save(applicationContext, _tasks.value)
                     serviceScope.launch { segmentWorker.cleanup(id) }
                 }
                 stopForegroundIfIdle()
@@ -117,19 +158,48 @@ class DownloadService : Service() {
             }
         }
 
-        return START_NOT_STICKY
+        val hasRunning = _tasks.value.any {
+            it.status == DownloadStatus.DOWNLOADING ||
+                it.status == DownloadStatus.MERGING ||
+                it.status == DownloadStatus.QUEUED
+        }
+        return if (hasRunning) START_STICKY else START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        DownloadStore.save(applicationContext, _tasks.value)
     }
 
     private fun enqueueTask(task: DownloadTask) {
         _tasks.update { current ->
             if (current.any { it.id == task.id }) current else current + task
         }
+        DownloadStore.save(applicationContext, _tasks.value)
         pausedFlags[task.id] = false
         startDownloadJob(task)
     }
 
+    @SuppressLint("WakelockTimeout")
+    private fun acquireWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(6 * 60 * 60 * 1000L)
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        }
+    }
+
     private fun startDownloadJob(task: DownloadTask) {
         activeJobs.remove(task.id)?.cancel()
+        acquireWakeLock()
         updateTaskStatus(task.id, DownloadStatus.DOWNLOADING)
 
         lateinit var launchedJob: Job
@@ -143,7 +213,11 @@ class DownloadService : Service() {
                 onStatusChange = { status ->
                     updateTaskStatus(task.id, status)
                     if (status == DownloadStatus.MERGING) {
-                        updateNotificationThrottled("Merging chunks: ${task.fileName}", 100)
+                        val manager = getSystemService(NotificationManager::class.java)
+                        manager.notify(
+                            NOTIFICATION_ID,
+                            buildNotification("Merging chunks: ${task.fileName}", 100)
+                        )
                     }
                 },
                 onProgress = { downloaded, total, chunkProgress ->
@@ -168,6 +242,8 @@ class DownloadService : Service() {
                 it.status == DownloadStatus.QUEUED
         }
         if (!hasRunning && activeJobs.isEmpty()) {
+            releaseWakeLock()
+            DownloadStore.save(applicationContext, _tasks.value)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -179,6 +255,7 @@ class DownloadService : Service() {
                 if (it.id == id) it.copy(activeSegments = segments) else it
             }
         }
+        DownloadStore.save(applicationContext, _tasks.value)
     }
 
     private fun updateTaskProgress(
@@ -200,12 +277,18 @@ class DownloadService : Service() {
                 }
             }
         }
+        val now = System.currentTimeMillis()
+        val prev = lastPersistMs.get()
+        if (now - prev >= 2000L && lastPersistMs.compareAndSet(prev, now)) {
+            DownloadStore.save(applicationContext, _tasks.value)
+        }
     }
 
     private fun updateTaskStatus(id: String, status: DownloadStatus) {
         _tasks.update { list ->
             list.map { if (it.id == id) it.copy(status = status) else it }
         }
+        DownloadStore.save(applicationContext, _tasks.value)
     }
 
     private fun startForegroundWithNotification(text: String, progress: Int) {
@@ -231,12 +314,24 @@ class DownloadService : Service() {
     }
 
     private fun buildNotification(text: String, progress: Int): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("FastBrowser")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentIntent(pendingIntent)
             .setOngoing(true)
             .setSilent(true)
+            .setOnlyAlertOnce(true)
             .setProgress(100, progress, progress == 0)
             .build()
     }
@@ -259,6 +354,8 @@ class DownloadService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        DownloadStore.save(applicationContext, _tasks.value)
+        releaseWakeLock()
         serviceScope.cancel()
     }
 }

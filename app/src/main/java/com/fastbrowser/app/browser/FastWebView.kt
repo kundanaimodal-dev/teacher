@@ -3,6 +3,7 @@ package com.fastbrowser.app.browser
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.os.Message
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -13,9 +14,11 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
@@ -36,8 +39,11 @@ private class WebViewPageState(
 @Composable
 fun FastWebView(
     url: String,
+    initialReferer: String = "",
     modifier: Modifier = Modifier,
     isActive: Boolean = true,
+    isCurrentTab: Boolean = true,
+    canCloseTabOnBack: Boolean = false,
     javaScriptEnabled: Boolean = true,
     popupBlockEnabled: Boolean = true,
     desktopMode: Boolean = false,
@@ -45,10 +51,19 @@ fun FastWebView(
     adBlockFilter: AdBlockFilter = remember { AdBlockFilter() },
     onUrlChange: (String) -> Unit = {},
     onPageVisited: (url: String, title: String) -> Unit = { _, _ -> },
+    onOpenNewTab: (url: String, referer: String) -> Unit = { _, _ -> },
+    onCloseTabOnBack: () -> Unit = {},
     onDownloadDetected: () -> Unit = {},
     onProgressChange: (Int) -> Unit = {},
     onWebViewCreated: (WebView) -> Unit = {}
 ) {
+    val currentOnUrlChange by rememberUpdatedState(onUrlChange)
+    val currentOnPageVisited by rememberUpdatedState(onPageVisited)
+    val currentOnOpenNewTab by rememberUpdatedState(onOpenNewTab)
+    val currentOnDownloadDetected by rememberUpdatedState(onDownloadDetected)
+    val currentOnProgressChange by rememberUpdatedState(onProgressChange)
+    val currentIsCurrentTab by rememberUpdatedState(isCurrentTab)
+
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var canGoBack by remember { mutableStateOf(false) }
     var lastHandledUrl by remember { mutableStateOf(url) }
@@ -62,8 +77,21 @@ fun FastWebView(
         )
     }
 
-    BackHandler(enabled = isActive && canGoBack) {
-        webViewRef?.goBack()
+    BackHandler(enabled = isActive && (canGoBack || canCloseTabOnBack)) {
+        if (canGoBack) {
+            webViewRef?.goBack()
+        } else if (canCloseTabOnBack) {
+            onCloseTabOnBack()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching {
+                webViewRef?.stopLoading()
+                webViewRef?.destroy()
+            }
+        }
     }
 
     AndroidView(
@@ -111,7 +139,7 @@ fun FastWebView(
                             mimetype = mimetype,
                             referer = pageState.currentPageUrl
                         )
-                        onDownloadDetected()
+                        currentOnDownloadDetected()
                     }
                 }
 
@@ -160,7 +188,7 @@ fun FastWebView(
                         newUrl?.let {
                             pageState.currentPageUrl = it
                             lastHandledUrl = it
-                            onUrlChange(it)
+                            currentOnUrlChange(it)
                         }
                         canGoBack = view?.canGoBack() == true
                         if (adBlockFilter.enabled && pageState.lastJsEnabled) {
@@ -171,6 +199,17 @@ fun FastWebView(
                         }
                     }
 
+                    override fun onPageCommitVisible(view: WebView?, url: String?) {
+                        super.onPageCommitVisible(view, url)
+                        if (adBlockFilter.enabled && pageState.lastJsEnabled) {
+                            val earlyScript = adBlockFilter.antiAdEarlyScript(pageState.blockPopups)
+                            if (earlyScript.isNotEmpty()) {
+                                view?.evaluateJavascript(earlyScript, null)
+                            }
+                            view?.evaluateJavascript(adBlockFilter.cosmeticBlockScript(), null)
+                        }
+                    }
+
                     override fun onPageFinished(view: WebView?, finishedUrl: String?) {
                         super.onPageFinished(view, finishedUrl)
                         canGoBack = view?.canGoBack() == true
@@ -178,7 +217,7 @@ fun FastWebView(
                             (finishedUrl.startsWith("http://") || finishedUrl.startsWith("https://"))
                         ) {
                             val pageTitle = view?.title?.takeIf { it.isNotBlank() } ?: finishedUrl
-                            onPageVisited(finishedUrl, pageTitle)
+                            currentOnPageVisited(finishedUrl, pageTitle)
                         }
                         if (adBlockFilter.enabled && pageState.lastJsEnabled) {
                             view?.evaluateJavascript(adBlockFilter.cosmeticBlockScript(), null)
@@ -189,7 +228,9 @@ fun FastWebView(
                 webChromeClient = object : WebChromeClient() {
                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
                         super.onProgressChanged(view, newProgress)
-                        onProgressChange(newProgress)
+                        if (currentIsCurrentTab) {
+                            currentOnProgressChange(newProgress)
+                        }
                     }
 
                     override fun onCreateWindow(
@@ -230,8 +271,10 @@ fun FastWebView(
                                 return
                             }
                             if (!isDirectDownload) {
+                                val referer = pageState.currentPageUrl
                                 mainWebView.post {
-                                    mainWebView.loadUrl(targetUrl)
+                                    // Open target in a new tab (like Brave) with Referer so hotlink-protected links work
+                                    currentOnOpenNewTab(targetUrl, referer)
                                 }
                             }
                         }
@@ -264,7 +307,7 @@ fun FastWebView(
                                     mimetype = mimetype,
                                     referer = pageState.currentPageUrl
                                 )
-                                mainWebView.post { onDownloadDetected() }
+                                mainWebView.post { currentOnDownloadDetected() }
                             }
                             handleTargetUrl(downloadUrl, isDirectDownload = true)
                         }
@@ -285,10 +328,15 @@ fun FastWebView(
                 webViewRef = this
                 onWebViewCreated(this)
                 lastHandledUrl = url
-                loadUrl(url)
+                if (initialReferer.isNotBlank()) {
+                    loadUrl(url, mapOf("Referer" to initialReferer))
+                } else {
+                    loadUrl(url)
+                }
             }
         },
         update = { webView ->
+            webView.visibility = if (isCurrentTab) View.VISIBLE else View.GONE
             pageState.blockPopups = popupBlockEnabled
             webView.settings.javaScriptCanOpenWindowsAutomatically = !popupBlockEnabled
             webView.settings.setSupportMultipleWindows(true)

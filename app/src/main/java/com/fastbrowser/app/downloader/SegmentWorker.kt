@@ -25,6 +25,7 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.dnsoverhttps.DnsOverHttps
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -32,7 +33,6 @@ import java.io.IOException
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.net.InetAddress
-import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -48,10 +48,8 @@ class SegmentWorker(
     private val minSegmentedBytes = 64 * 1024L
     private val progressThrottleMs = 500L
 
-    // Hardcoded 10-second connection refresh (cut & resume) + 5-second stall watchdog
-    private val baseRefreshIntervalMs = 10_000L
-    private val refreshStaggerMs = 400L
-    private val stallTimeoutMs = 5_000L
+    // Stall watchdog (only reconnects if 0 bytes received for 15s) — no forced 10s cuts
+    private val stallTimeoutMs = 15_000L
     private val maxConsecutiveErrors = 20
     private val maxRateLimitRetries = 60
 
@@ -235,7 +233,6 @@ class SegmentWorker(
         }
 
         var currentWrittenByte = chunkStartByte + localWritten
-        val refreshIntervalMs = baseRefreshIntervalMs + (index * refreshStaggerMs)
         var consecutiveErrors = 0
         var rateLimitRetries = 0
         var activeUrl = task.url
@@ -246,76 +243,64 @@ class SegmentWorker(
             delay(index * 50L)
         }
 
-        RandomAccessFile(partFile, "rw").use { raf ->
-            val channel = raf.channel
-            channel.position(localWritten)
+        while (currentWrittenByte <= chunkEndByte && !isPaused()) {
+            val request = buildRequest(activeUrl, task.headers)
+                .addHeader("Range", "bytes=$currentWrittenByte-$chunkEndByte")
+                .build()
 
-            while (currentWrittenByte <= chunkEndByte && !isPaused()) {
-                val request = buildRequest(activeUrl, task.headers)
-                    .addHeader("Range", "bytes=$currentWrittenByte-$chunkEndByte")
-                    .build()
+            val activeCall = client.newCall(request)
+            val streamStarted = AtomicBoolean(false)
+            val lastByteTimeMs = AtomicLong(System.currentTimeMillis())
+            val stallTriggered = AtomicBoolean(false)
+            var bytesThisAttempt = 0L
 
-                val activeCall = client.newCall(request)
-                val streamStarted = AtomicBoolean(false)
-                val streamStartMs = AtomicLong(0L)
-                val lastByteTimeMs = AtomicLong(System.currentTimeMillis())
-                val refreshTriggered = AtomicBoolean(false)
-                val stallTriggered = AtomicBoolean(false)
-                var bytesThisAttempt = 0L
-
-                val watcher = launch(Dispatchers.IO) {
-                    while (isActive) {
-                        delay(250L)
-                        if (isPaused()) {
-                            activeCall.cancel()
-                            break
-                        }
-                        if (!streamStarted.get()) {
-                            continue
-                        }
-                        val now = System.currentTimeMillis()
-                        if (now - streamStartMs.get() >= refreshIntervalMs) {
-                            refreshTriggered.set(true)
-                            activeCall.cancel()
-                            break
-                        }
-                        if (now - lastByteTimeMs.get() >= stallTimeoutMs) {
-                            stallTriggered.set(true)
-                            activeCall.cancel()
-                            break
-                        }
+            val watcher = launch(Dispatchers.IO) {
+                while (isActive) {
+                    delay(500L)
+                    if (isPaused()) {
+                        activeCall.cancel()
+                        break
+                    }
+                    if (!streamStarted.get()) {
+                        continue
+                    }
+                    val now = System.currentTimeMillis()
+                    if (now - lastByteTimeMs.get() >= stallTimeoutMs) {
+                        stallTriggered.set(true)
+                        activeCall.cancel()
+                        break
                     }
                 }
+            }
 
-                try {
-                    activeCall.execute().use { response ->
-                        if (response.code == 200) {
-                            throw RangeNotSupportedException()
+            try {
+                activeCall.execute().use { response ->
+                    if (response.code == 200) {
+                        throw RangeNotSupportedException()
+                    }
+                    if (response.code == 416) {
+                        if (currentWrittenByte > chunkEndByte) {
+                            return@coroutineScope
                         }
-                        if (response.code == 416) {
-                            if (currentWrittenByte > chunkEndByte) {
-                                return@coroutineScope
-                            }
-                            throw IOException("HTTP 416 at byte $currentWrittenByte for chunk $index")
-                        }
-                        if ((response.code == 401 || response.code == 403) && activeUrl != task.url) {
-                            activeUrl = task.url
-                            throw IOException("Chunk $index HTTP ${response.code}, retrying original URL")
-                        }
-                        if (response.code == 429 || response.code == 503) {
-                            throw RateLimitedException(response.code)
-                        }
-                        if (response.code != 206) {
-                            throw IOException("Chunk $index HTTP ${response.code}")
-                        }
-                        val body = response.body ?: throw IOException("Empty body for chunk $index")
+                        throw IOException("HTTP 416 at byte $currentWrittenByte for chunk $index")
+                    }
+                    if ((response.code == 401 || response.code == 403) && activeUrl != task.url) {
+                        activeUrl = task.url
+                        throw IOException("Chunk $index HTTP ${response.code}, retrying original URL")
+                    }
+                    if (response.code == 429 || response.code == 503) {
+                        throw RateLimitedException(response.code)
+                    }
+                    if (response.code != 206) {
+                        throw IOException("Chunk $index HTTP ${response.code}")
+                    }
+                    val body = response.body ?: throw IOException("Empty body for chunk $index")
 
-                        val nowStart = System.currentTimeMillis()
-                        streamStartMs.set(nowStart)
-                        lastByteTimeMs.set(nowStart)
-                        streamStarted.set(true)
+                    lastByteTimeMs.set(System.currentTimeMillis())
+                    streamStarted.set(true)
 
-                        body.byteStream().use { input ->
+                    body.byteStream().use { input ->
+                        BufferedOutputStream(FileOutputStream(partFile, localWritten > 0L), bufferSize).use { output ->
                             while (!isPaused()) {
                                 val remaining = (chunkEndByte - currentWrittenByte) + 1
                                 val maxToRead = minOf(buffer.size.toLong(), remaining).toInt()
@@ -324,10 +309,7 @@ class SegmentWorker(
                                 val read = input.read(buffer, 0, maxToRead)
                                 if (read == -1) break
 
-                                val byteBuffer = ByteBuffer.wrap(buffer, 0, read)
-                                while (byteBuffer.hasRemaining()) {
-                                    channel.write(byteBuffer)
-                                }
+                                output.write(buffer, 0, read)
 
                                 localWritten += read
                                 currentWrittenByte += read
@@ -343,62 +325,51 @@ class SegmentWorker(
                                         snapshotChunks(chunkWrittenBytes, chunkExpectedBytes)
                                     )
                                 }
-
-                                if (System.currentTimeMillis() - streamStartMs.get() >= refreshIntervalMs) {
-                                    refreshTriggered.set(true)
-                                    break
-                                }
                             }
+                            output.flush()
                         }
                     }
+                }
 
-                    if (bytesThisAttempt > 0L) {
-                        consecutiveErrors = 0
-                    } else if (!refreshTriggered.get() && !isPaused() && currentWrittenByte <= chunkEndByte) {
-                        consecutiveErrors++
-                        if (consecutiveErrors > maxConsecutiveErrors) {
-                            throw IOException("Chunk $index EOF with 0 bytes too many times")
-                        }
-                        delay(minOf(consecutiveErrors * 400L, 2500L))
+                if (bytesThisAttempt > 0L) {
+                    consecutiveErrors = 0
+                    rateLimitRetries = 0
+                } else if (!isPaused() && currentWrittenByte <= chunkEndByte) {
+                    consecutiveErrors++
+                    if (consecutiveErrors > maxConsecutiveErrors) {
+                        throw IOException("Chunk $index EOF with 0 bytes too many times")
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: RangeNotSupportedException) {
-                    throw e
-                } catch (e: RateLimitedException) {
-                    if (isPaused()) break
-                    rateLimitRetries++
-                    if (rateLimitRetries > maxRateLimitRetries) throw e
-                    delay(1500L)
-                } catch (e: IOException) {
-                    if (isPaused()) break
+                    delay(minOf(consecutiveErrors * 400L, 2500L))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: RangeNotSupportedException) {
+                throw e
+            } catch (e: RateLimitedException) {
+                if (isPaused()) break
+                rateLimitRetries++
+                if (rateLimitRetries > maxRateLimitRetries) throw e
+                delay(1500L)
+            } catch (e: IOException) {
+                if (isPaused()) break
 
-                    if (refreshTriggered.get()) {
-                        if (bytesThisAttempt > 0L) {
-                            consecutiveErrors = 0
-                            rateLimitRetries = 0
-                        }
-                    } else if (stallTriggered.get()) {
-                        if (bytesThisAttempt > 0L) {
-                            consecutiveErrors = 0
-                            rateLimitRetries = 0
-                        } else {
-                            consecutiveErrors++
-                        }
-                        if (consecutiveErrors > maxConsecutiveErrors) throw e
-                        delay(minOf(consecutiveErrors * 300L, 2000L))
-                    } else {
-                        if (bytesThisAttempt > 0L) {
-                            consecutiveErrors = 0
-                            rateLimitRetries = 0
-                        } else {
-                            consecutiveErrors++
-                        }
-                        if (consecutiveErrors > maxConsecutiveErrors) throw e
-                        delay(minOf(consecutiveErrors * 500L, 3000L))
-                    }
-                } finally {
-                    watcher.cancel()
+                if (bytesThisAttempt > 0L) {
+                    consecutiveErrors = 0
+                    rateLimitRetries = 0
+                } else {
+                    consecutiveErrors++
+                }
+                if (consecutiveErrors > maxConsecutiveErrors) throw e
+                val backoffMs = if (stallTriggered.get()) 500L else minOf(consecutiveErrors * 500L, 3000L)
+                delay(backoffMs)
+            } finally {
+                watcher.cancel()
+                val actualLen = if (partFile.exists()) partFile.length().coerceAtMost(expectedLength) else 0L
+                if (actualLen != localWritten) {
+                    totalDownloaded.addAndGet(actualLen - localWritten)
+                    localWritten = actualLen
+                    currentWrittenByte = chunkStartByte + localWritten
+                    chunkWrittenBytes.set(index, localWritten)
                 }
             }
         }
@@ -466,11 +437,12 @@ class SegmentWorker(
                 onProgress(0L, resolvedTotal, emptyList())
 
                 body.byteStream().use { input ->
-                    FileOutputStream(tempFile, false).use { output ->
+                    BufferedOutputStream(FileOutputStream(tempFile, false), bufferSize).use { output ->
                         val buffer = ByteArray(bufferSize)
                         var read: Int
                         while (input.read(buffer).also { read = it } != -1) {
                             if (isPaused()) {
+                                output.flush()
                                 onProgress(downloaded, resolvedTotal, emptyList())
                                 return@coroutineScope DownloadStatus.PAUSED
                             }
@@ -480,6 +452,7 @@ class SegmentWorker(
                                 onProgress(downloaded, resolvedTotal, emptyList())
                             }
                         }
+                        output.flush()
                     }
                 }
             }
@@ -624,9 +597,9 @@ class SegmentWorker(
                 .protocols(listOf(Protocol.HTTP_1_1))
                 .dispatcher(dispatcher)
                 .connectionPool(ConnectionPool(32, 2, TimeUnit.MINUTES))
-                .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(15, TimeUnit.SECONDS)
-                .writeTimeout(15, TimeUnit.SECONDS)
+                .connectTimeout(25, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .writeTimeout(25, TimeUnit.SECONDS)
                 .followRedirects(true)
                 .followSslRedirects(true)
                 .retryOnConnectionFailure(true)

@@ -317,8 +317,12 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         "/analytics.js",
         "/gtag/js",
         "/gtm.js",
-        "/fbevents.js"
+        "/fbevents.js",
+        "tag.min.js",
+        "sw.js"
     )
+
+    private val rotatingHexScriptRegex = Regex("/[a-f0-9]{24,40}\\.js(\\?|$)")
 
     fun initAndSyncCache(context: Context) {
         if (!cacheInitialized.compareAndSet(false, true)) return
@@ -426,7 +430,7 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
 
         val matchesAdResource = suspiciousThirdPartyScriptPatterns.any { pattern ->
             lowerUrl.contains(pattern)
-        }
+        } || rotatingHexScriptRegex.containsMatchIn(lowerUrl)
         if (matchesAdResource) {
             _blockedCount.update { it + 1 }
             return true
@@ -492,11 +496,16 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         if (!blockPopups) return ""
         return """
             (function() {
-                if (window.__fastBrowserPopupGuard) return;
-                window.__fastBrowserPopupGuard = true;
+                if (window.__fastBrowserPopupGuardUrl === location.href) return;
+                window.__fastBrowserPopupGuardUrl = location.href;
                 var origOpen = window.open;
-                var lastUserTapAt = 0;
-                var markTap = function() { lastUserTapAt = Date.now(); };
+                var lastButtonTapAt = 0;
+                var markTap = function(e) {
+                    var t = e && e.target;
+                    if (t && t.closest && t.closest('a[href], button, [role="button"], input[type="submit"], input[type="button"]')) {
+                        lastButtonTapAt = Date.now();
+                    }
+                };
                 document.addEventListener('pointerdown', markTap, true);
                 document.addEventListener('touchstart', markTap, true);
                 document.addEventListener('click', markTap, true);
@@ -504,7 +513,7 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
                 var adMarkers = ['popads', 'popcash', 'popunder', 'adsterra', 'propeller',
                     'exoclick', 'onclk', 'onclick', 'doubleclick', 'realsrv', 'magsrv',
                     'tsyndicate', 'monetag', 'highperformanceformat', 'effectivegatecpm',
-                    'profitablegatecpm', 'zoneid=', 'clickid='];
+                    'profitablegatecpm', 'zoneid=', 'clickid=', '1xbet', 'melbet', 'mostbet'];
 
                 window.open = function(url, target, features) {
                     var u = (url || '').toString().trim();
@@ -517,8 +526,8 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
                             return null;
                         }
                     }
-                    // Allow user-initiated clicks (like "Get Link" buttons), block background auto-popups
-                    if (Date.now() - lastUserTapAt > 2500) {
+                    // Allow real button/link taps (like "Get Link"), block body-click popunders & auto-popups
+                    if (Date.now() - lastButtonTapAt > 2000) {
                         return null;
                     }
                     return origOpen ? origOpen.call(window, url, target, features) : null;
@@ -530,13 +539,18 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
     fun cosmeticBlockScript(): String {
         return """
             (function() {
-                if (!window.__fastBrowserAdCssApplied) {
-                    window.__fastBrowserAdCssApplied = true;
+                if (!document.getElementById('__fastbrowser_ad_css')) {
                     var style = document.createElement('style');
+                    style.id = '__fastbrowser_ad_css';
                     style.textContent = `
                         ins.adsbygoogle,
                         [id^="google_ads_iframe"],
                         [id^="div-gpt-ad"],
+                        [id*="mgid"],
+                        [class*="mgid"],
+                        [id*="taboola"],
+                        [id*="outbrain"],
+                        [data-zone],
                         iframe[src*="doubleclick"],
                         iframe[src*="googlesyndication"],
                         iframe[src*="adsterra"],
@@ -548,6 +562,10 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
                         iframe[src*="highperformanceformat"],
                         iframe[src*="effectivegatecpm"],
                         iframe[src*="profitablegatecpm"],
+                        a[href*="1xbet"],
+                        a[href*="melbet"],
+                        a[href*="mostbet"],
+                        a[href*="parimatch"],
                         .adsbygoogle,
                         .ad-banner,
                         .ad-container,
@@ -570,7 +588,8 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
                         if (el.tagName === 'IFRAME') {
                             var src = (el.getAttribute('src') || '').toLowerCase();
                             if (!src || src === 'about:blank' || src.indexOf('pop') !== -1 ||
-                                src.indexOf('adsterra') !== -1 || src.indexOf('exoclick') !== -1) {
+                                src.indexOf('adsterra') !== -1 || src.indexOf('exoclick') !== -1 ||
+                                src.indexOf('zone') !== -1) {
                                 var r = el.getBoundingClientRect();
                                 if (r.width <= 2 || r.height <= 2 || r.width >= vw * 0.75) {
                                     el.style.display = 'none';
@@ -584,15 +603,29 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
                         var z = parseInt(cs.zIndex, 10);
                         if (isNaN(z) || z < 100) continue;
                         var rect = el.getBoundingClientRect();
-                        if (rect.width < vw * 0.65 || rect.height < vh * 0.65) continue;
-                        var hasInteractive = el.querySelector('button, input, video, a[href], form');
-                        var textLen = (el.innerText || '').trim().length;
-                        var isTransparent = cs.opacity === '0' ||
-                            cs.backgroundColor === 'transparent' ||
-                            cs.backgroundColor === 'rgba(0, 0, 0, 0)';
-                        if (isTransparent && !hasInteractive && textLen === 0) {
-                            el.style.pointerEvents = 'none';
-                            el.style.display = 'none';
+
+                        // 1) Transparent full-screen click-hijack overlay
+                        if (rect.width >= vw * 0.65 && rect.height >= vh * 0.65) {
+                            var hasInteractive = el.querySelector('button, input, video, a[href], form');
+                            var textLen = (el.innerText || '').trim().length;
+                            var isTransparent = cs.opacity === '0' ||
+                                cs.backgroundColor === 'transparent' ||
+                                cs.backgroundColor === 'rgba(0, 0, 0, 0)';
+                            if (isTransparent && !hasInteractive && textLen === 0) {
+                                el.style.pointerEvents = 'none';
+                                el.style.display = 'none';
+                            }
+                        }
+
+                        // 2) Sticky floating top/bottom ad banner containing ad iframe or external banner img
+                        if (cs.position === 'fixed' && rect.height <= 160 && rect.width >= vw * 0.5 &&
+                            (rect.top <= 10 || rect.bottom >= vh - 10)) {
+                            var hasAdChild = el.querySelector('iframe, a[target="_blank"] > img');
+                            var hasRealNav = el.querySelector('nav, input, form');
+                            if (hasAdChild && !hasRealNav && (el.innerText || '').trim().length < 25) {
+                                el.style.display = 'none';
+                                el.style.pointerEvents = 'none';
+                            }
                         }
                     }
                 }
