@@ -15,7 +15,6 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -27,7 +26,8 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
     private val _blockedCount = MutableStateFlow(0)
     val blockedCount: StateFlow<Int> = _blockedCount.asStateFlow()
 
-    private val remoteHosts = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var remoteHosts: Set<String> = emptySet()
     private val cacheInitialized = AtomicBoolean(false)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -37,11 +37,14 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         "googleapis.com",
         "googleusercontent.com",
         "youtube.com",
+        "youtu.be",
         "ytimg.com",
         "googlevideo.com",
         "github.com",
         "githubusercontent.com",
         "wikipedia.org",
+        "cloudflare.com",
+        "hcaptcha.com",
         "hubcloud",
         "hubdrive",
         "gdflix",
@@ -57,7 +60,17 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         "duckduckgo.com",
         "bing.com",
         "workers.dev",
-        "r2.dev"
+        "r2.dev",
+        "jsdelivr.net",
+        "cdnjs.cloudflare.com",
+        "unpkg.com",
+        "jquery.com"
+    )
+
+    private val allowedIframeKeywords = listOf(
+        "cloudflare", "recaptcha", "hcaptcha", "youtube", "youtu.be", "vimeo",
+        "dailymotion", "streamtape", "dood", "filemoon", "mixdrop", "mp4upload",
+        "vidhide", "hubcloud", "hubdrive", "gdflix", "filepress", "google.com"
     )
 
     private val blockedDomains = setOf(
@@ -328,6 +341,7 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         if (!cacheInitialized.compareAndSet(false, true)) return
         val filesDir = context.applicationContext.filesDir
         runCatching { File(filesDir, "adblock_hosts.txt").delete() }
+        runCatching { File(filesDir, "adblock_hosts_v2.txt").delete() }
         val cacheFile = File(filesDir, HOSTS_CACHE_FILE)
 
         if (cacheFile.exists()) {
@@ -337,19 +351,29 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         val ageMs = System.currentTimeMillis() - cacheFile.lastModified()
         if (!cacheFile.exists() || ageMs > TimeUnit.HOURS.toMillis(24)) {
             scope.launch {
-                val collected = HashSet<String>(8192)
+                val collected = HashSet<String>(65536)
                 REMOTE_HOSTS_URLS.forEach { sourceUrl ->
                     runCatching {
                         val conn = (URL(sourceUrl).openConnection() as HttpURLConnection).apply {
-                            connectTimeout = 8000
-                            readTimeout = 8000
+                            connectTimeout = 10000
+                            readTimeout = 15000
                         }
                         conn.inputStream.bufferedReader().use { reader ->
                             reader.forEachLine { line ->
-                                val cleanLine = line.substringBefore('#').trim()
+                                val raw = line.trim()
+                                if (raw.isEmpty() || raw.startsWith("#") ||
+                                    raw.startsWith("!") || raw.startsWith("[") || raw.startsWith("@@")
+                                ) {
+                                    return@forEachLine
+                                }
+                                val cleanLine = raw.substringBefore('#').trim()
                                 if (cleanLine.isNotEmpty()) {
                                     val parts = cleanLine.split(Regex("\\s+"))
-                                    val host = (if (parts.size >= 2) parts[1] else parts[0]).lowercase()
+                                    var host = (if (parts.size >= 2) parts[1] else parts[0])
+                                        .lowercase()
+                                        .removePrefix("*.")
+                                        .removePrefix("||")
+                                        .substringBefore('^')
                                     if (host.contains('.') && !host.startsWith(".") &&
                                         host != "localhost" && host != "0.0.0.0" &&
                                         !host.endsWith(".local") && !isSafeHost(host)
@@ -364,7 +388,7 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
                 }
                 if (collected.isNotEmpty()) {
                     runCatching { cacheFile.writeText(collected.joinToString("\n")) }
-                    remoteHosts.addAll(collected)
+                    remoteHosts = collected
                 }
             }
         }
@@ -372,13 +396,17 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
 
     private fun loadHostsFromFile(file: File) {
         runCatching {
+            val loaded = HashSet<String>(65536)
             file.bufferedReader().use { reader ->
                 reader.forEachLine { line ->
                     val host = line.substringBefore('#').trim().lowercase()
                     if (host.contains('.') && !host.startsWith(".") && !isSafeHost(host)) {
-                        remoteHosts.add(host)
+                        loaded.add(host)
                     }
                 }
+            }
+            if (loaded.isNotEmpty()) {
+                remoteHosts = loaded
             }
         }
     }
@@ -412,7 +440,11 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
         return false
     }
 
-    fun isThirdPartyAdResource(url: String, currentPageUrl: String): Boolean {
+    fun isThirdPartyAdResource(
+        url: String,
+        currentPageUrl: String,
+        requestHeaders: Map<String, String> = emptyMap()
+    ): Boolean {
         if (!enabled || url.isBlank()) return false
         if (shouldBlock(url)) return true
 
@@ -432,6 +464,26 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
             lowerUrl.contains(pattern)
         } || rotatingHexScriptRegex.containsMatchIn(lowerUrl)
         if (matchesAdResource) {
+            _blockedCount.update { it + 1 }
+            return true
+        }
+
+        // Block cross-domain ad iframes from unknown third-party domains
+        val secFetchDest = requestHeaders.entries
+            .firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }
+            ?.value
+            ?.lowercase()
+            .orEmpty()
+        val acceptHeader = requestHeaders.entries
+            .firstOrNull { it.key.equals("Accept", ignoreCase = true) }
+            ?.value
+            ?.lowercase()
+            .orEmpty()
+
+        val isIframeSubDoc = secFetchDest == "iframe" ||
+            (secFetchDest.isEmpty() && acceptHeader.contains("text/html"))
+
+        if (isIframeSubDoc && allowedIframeKeywords.none { host.contains(it) }) {
             _blockedCount.update { it + 1 }
             return true
         }
@@ -532,6 +584,27 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
                     }
                     return origOpen ? origOpen.call(window, url, target, features) : null;
                 };
+
+                // Block detached hidden <a target="_blank">.click() popunder traps
+                if (!window.__fastBrowserAnchorGuard && HTMLAnchorElement && HTMLAnchorElement.prototype) {
+                    window.__fastBrowserAnchorGuard = true;
+                    var origAnchorClick = HTMLAnchorElement.prototype.click;
+                    HTMLAnchorElement.prototype.click = function() {
+                        var href = (this.getAttribute('href') || '').toLowerCase();
+                        var inDom = document.body && document.body.contains(this);
+                        var isBlobOrDl = href.indexOf('blob:') === 0 ||
+                            href.indexOf('data:') === 0 || this.hasAttribute('download');
+                        if (!inDom && !isBlobOrDl && href.indexOf('http') === 0 && this.target === '_blank') {
+                            try {
+                                var u = new URL(href, window.location.href);
+                                if (u.hostname !== window.location.hostname) {
+                                    return;
+                                }
+                            } catch (e) {}
+                        }
+                        return origAnchorClick.apply(this, arguments);
+                    };
+                }
             })();
         """.trimIndent()
     }
@@ -628,6 +701,29 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
                             }
                         }
                     }
+
+                    // 3) Standard IAB ad banner images linking off-site (preserve real download buttons)
+                    var safeBtnRe = /(download|get\s*link|verify|instant|server|drive|cloud|1080p|720p|480p|fast)/i;
+                    var safeHostRe = /(hubcloud|hubdrive|gdflix|filepress|pixeldrain|gofile|mediafire|mega\.nz|google\.com|indown|youtube)/i;
+                    var adLinks = document.querySelectorAll('a[href^="http"] > img');
+                    for (var j = 0; j < adLinks.length; j++) {
+                        var img = adLinks[j];
+                        var link = img.parentElement;
+                        var href = link.getAttribute('href') || '';
+                        try {
+                            var parsed = new URL(href, window.location.href);
+                            if (parsed.hostname === window.location.hostname || safeHostRe.test(parsed.hostname)) continue;
+                            var ir = img.getBoundingClientRect();
+                            var txt = (link.innerText || '') + ' ' + (img.alt || '') + ' ' + (link.title || '');
+                            if (safeBtnRe.test(txt)) continue;
+                            var isIabSize = (ir.width >= 280 && ir.height >= 45 && ir.height <= 260) ||
+                                (ir.width >= 150 && ir.height >= 240);
+                            if (isIabSize) {
+                                link.style.display = 'none';
+                                link.style.pointerEvents = 'none';
+                            }
+                        } catch (e) {}
+                    }
                 }
 
                 cleanAdOverlays();
@@ -645,10 +741,12 @@ class AdBlockFilter(initialEnabled: Boolean = true) {
     }
 
     companion object {
-        private const val HOSTS_CACHE_FILE = "adblock_hosts_v2.txt"
+        private const val HOSTS_CACHE_FILE = "adblock_hosts_v3.txt"
         private val REMOTE_HOSTS_URLS = listOf(
-            "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
-            "https://adaway.org/hosts.txt"
+            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt",
+            "https://small.oisd.nl/domainswild2",
+            "https://raw.githubusercontent.com/r-a-y/mobile-hosts/master/AdguardDNS.txt",
+            "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext"
         )
     }
 }

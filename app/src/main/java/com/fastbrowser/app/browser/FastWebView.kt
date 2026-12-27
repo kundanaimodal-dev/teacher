@@ -171,7 +171,11 @@ fun FastWebView(
                             return adBlockFilter.emptyResponse()
                         }
                         if (!req.isForMainFrame &&
-                            adBlockFilter.isThirdPartyAdResource(reqUrl, pageState.currentPageUrl)
+                            adBlockFilter.isThirdPartyAdResource(
+                                url = reqUrl,
+                                currentPageUrl = pageState.currentPageUrl,
+                                requestHeaders = req.requestHeaders.orEmpty()
+                            )
                         ) {
                             return adBlockFilter.emptyResponse()
                         }
