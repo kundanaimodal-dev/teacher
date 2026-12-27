@@ -280,7 +280,7 @@ fun FastWebView(
                         }
 
                         tempWebView.settings.apply {
-                            javaScriptEnabled = pageState.lastJsEnabled
+                            this.javaScriptEnabled = pageState.lastJsEnabled
                             domStorageEnabled = true
                             userAgentString = pageState.activeUserAgent
                         }
